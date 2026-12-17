@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
 # Crates are added by each simulation spec (.kiro/specs/*) once its design is approved.
-members = ["crates/budget-sim"]
+members = ["crates/budget-sim", "crates/emulator-validation"]

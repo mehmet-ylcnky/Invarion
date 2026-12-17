@@ -11,7 +11,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit 9f66
 | E3 | **Confirmed** | Uniform: StaticQuota and Hierarchical utilization 0.9929 ± 0.0003 (≥ 0.99); early false-denial rate per request 0.0001. |
 | E4 | **Confirmed** | Skewed: StaticQuota early false-denial rate 0.877 per attempt, 0.082 per request (Central 0); utilization 0.771 vs Central 0.998. |
 | E5 | **Refuted** | Skewed: Hierarchical early false-denial rate per attempt 0.125 vs StaticQuota 0.877 (far below, as expected), but per request only halved (0.044 vs 0.082). Messages per call 0.76 (< 1). Utilization 0.959 vs Central 0.998: 3.9 points below, not within 1%. No point of the reserve × top-up grid comes within 1%; the best (reserve 75%, top-up B/(8K)) reaches 0.972. |
-| E6 | **Confirmed** | Optimistic overshoot is positive on average in every case (CI excludes 0 in most), e.g. $0.055 ± 0.022 uniform, $0.007 ± 0.006 skewed; about one worst-case call, < $1, far below the $4.9 bound. Per-seed maximum: see the command under "Checks still to run". |
+| E6 | **Confirmed** | Optimistic overshoot is positive on average in every case (CI excludes 0 in most), e.g. $0.055 ± 0.022 uniform, $0.007 ± 0.006 skewed; about one worst-case call, < $1, far below the $4.9 bound. Over all 930 Optimistic runs (31 cases × 30 seeds), 350 overshoot (38%); the largest is $0.206 (uniform, seed 29), about 3.8 maximum worst-case calls. |
 | E7 | **Confirmed, qualified by E10** | Among the hard strategies Central has the highest utilization at every latency and in every sweep point (≥ 0.989). Its overhead is < 1% at 1 and 20 ms and above 1% at 100 and 300 ms, as expected. It is not the fairest (E10). |
 | E8 | **Partly refuted** | Slack ratio 0.489–0.493 for every strategy (confirmed). Peak slack is $0.50 (1.5% of B) uniform and $0.21 (2.1% of B) skewed, not "a few dollars" (refuted): with 50 workers at most about 50 calls are open at once. |
 | E9 | **Not yet** | Phase D (emulator and Strands). |
@@ -44,11 +44,3 @@ Skewed, L = 20 ms, one parameter at a time; every other parameter at its default
 ## Conclusion for spec 01
 
 With no failures, a central counter is the best enforcement choice for these LLM workloads on safety and utilization at every tested latency, and on overhead up to about 80 ms one-way. Its weaknesses are first-come-first-served unfairness under skewed demand (E10) and latency, not lost budget. No Hierarchical configuration matched it within 1% utilization. StaticQuota is the fairest by construction and wastes up to 46% of the budget under high skew. Optimistic matches Central's utilization and overshoots by about one call. Decentralized designs must justify themselves by availability (spec 02) and reclaim (spec 03), and Hierarchical needs a spend-rate-aware top-up rule to be competitive.
-
-## Checks still to run
-
-Optimistic per-seed maximum overshoot and the share of seeds with any overshoot (E6):
-
-```sh
-awk -F, 'NR>1 && $5=="Optimistic" {t++; if ($7>0) n++; if ($7>m) {m=$7; c=$2" seed "$6}} END {print "max $" m " (" c "), seeds with overshoot " n "/" t}' docs/simulations/01-central-vs-local-baseline/results.csv
-```

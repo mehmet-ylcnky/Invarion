@@ -1,0 +1,19 @@
+[package]
+name = "emulator-validation"
+version = "0.1.0"
+edition = "2024"
+description = "Spec 01 Phase D: ledger operations against DynamoDB and Bedrock Runtime on a local AWS Emulator"
+license-file = "../../LICENSE"
+publish = false
+
+# R11.2: only the AWS SDK for Rust, Tokio and (from task D6) the strands crate.
+[dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-dynamodb = "1"
+aws-sdk-bedrockruntime = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# A custom main sets SSL_CERT_FILE before the Tokio runtime starts any thread.
+[[test]]
+name = "spike_d1"
+harness = false
