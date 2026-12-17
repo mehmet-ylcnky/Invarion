@@ -50,6 +50,12 @@ timeout 120 java -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
 timeout 900 java -Xmx8g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
   -config baseline-xl.cfg -deadlock -workers auto -cleanup \
   MCHierarchicalBudget.tla 2>&1 | tee baseline-xl.out
+
+# Negative control: expected to FAIL with a GlobalBudgetSafety counterexample.
+# The trace is printed and saved in estimate.out.
+timeout 120 java -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
+  -config estimate.cfg -deadlock -workers auto -cleanup \
+  MCHierarchicalBudget.tla 2>&1 | tee estimate.out
 ```
 
 ## Results
@@ -59,5 +65,20 @@ timeout 900 java -Xmx8g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
 | `baseline.cfg` | all invariants hold | **all hold**, no error | 14,056 (34,987 generated) | 31 | 1 s |
 | `baseline-large.cfg` | all invariants hold | **all hold**, no error | 337,673 (1,324,248 generated) | 41 | 5 s |
 | `baseline-xl.cfg` | all invariants hold | **all hold**, no error | 6,069,144 (32,993,378 generated) | 51 | 1 min 3 s |
+| `estimate.cfg` | GlobalBudgetSafety violated | **violated, as expected** | 739 (1,671 generated) | 6 | < 1 s |
 
 TLA+ tools: TLC2 Version 2026.12.16.022133 (rev 7c00e6c), SANY2 2.2, OpenJDK 21.0.13 (Ubuntu), 14 workers, 3,495 MB heap. Machine: Intel Core Ultra 7 165U, 14 logical CPUs, 15 GiB RAM, Linux 6.18.58.1 on WSL2. Fingerprint collision probability (optimistic): 1.6E-11 for `baseline.cfg`, 1.8E-8 for `baseline-large.cfg` (2.9E-10 based on actual fingerprints), 8.9E-6 for `baseline-xl.cfg` (5.3E-7 based on actual fingerprints; 7,282 MB heap). Run 2026-12-17.
+
+## Negative-control counterexample (`estimate.cfg`)
+
+TLC's shortest trace, 5 states, all at the root `r` with `B = 2`. Each call reserves `w − 1` but may cost `w`.
+
+| State | Action | Open reservations at `r` (worst case → held) | `spent[r]` | `avail[r]` |
+|---|---|---|---|---|
+| 1 | initial | none | 0 | 2 |
+| 2 | Reserve, w = 2 | 2 → 1 | 0 | 1 |
+| 3 | Reserve, w = 1 | 2 → 1, 1 → 0 | 0 | 1 |
+| 4 | Settle the w = 1 call at a = 1 | 2 → 1 | 1 | 0 |
+| 5 | Settle the w = 2 call at a = 2 | none | **3** | −1 |
+
+At state 5 `Σ spent = 3 > B = 2`. Both calls stayed within their own worst case; the bound broke only because the reservations held less than that worst case. Under worst-case reservation the first call would have held 2, leaving `avail = 0`, and the second call would have been refused. The full trace is in `estimate.out`; TLC also wrote a trace-exploration spec, `MCHierarchicalBudget_TTrace_1797538416.tla`.
