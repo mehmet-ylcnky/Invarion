@@ -1,6 +1,6 @@
 # Invarion
 
-**Local autonomy. Global guarantees.**
+Research on keeping AI agents that act independently within shared limits, such as a total budget, that none of them can exceed together.
 
 A research project on enforcing hard global limits across many autonomous AI agents, starting with one question: can an orchestrator and its sub-agents share an LLM budget in dollars so that it can never be exceeded, without sending every call through one central counter, and is that worth doing?
 
