@@ -1,8 +1,8 @@
 # Invarion
 
-Research on keeping AI agents that act independently within shared limits, such as a total budget, that none of them can exceed together.
+Shared limits for groups of AI agents.
 
-A research project on enforcing hard global limits across many autonomous AI agents, starting with one question: can an orchestrator and its sub-agents share an LLM budget in dollars so that it can never be exceeded, without sending every call through one central counter, and is that worth doing?
+A research project on enforcing hard global limits, such as a total budget, across many AI agents that act independently. It starts with one question: can an orchestrator and its sub-agents share an LLM budget in dollars so that it can never be exceeded, without sending every call through one central counter, and is that worth doing?
 
 Status: **planning**. The first simulation is specified and under review. No implementation yet.
 
