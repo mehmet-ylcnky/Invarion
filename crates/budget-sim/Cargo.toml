@@ -1,0 +1,10 @@
+[package]
+name = "budget-sim"
+version = "0.1.0"
+edition = "2024"
+description = "Spec 01: deterministic discrete-event simulation of shared LLM budget enforcement"
+license-file = "../../LICENSE"
+publish = false
+
+# R11.2: the simulation uses the Rust standard library only. Do not add dependencies.
+[dependencies]
