@@ -39,3 +39,21 @@ So the parts of Bedrock that spec 01 uses work, although the compatibility check
 - **Model ID.** The emulator, like AWS, rejects the bare `amazon.nova-micro-v1:0` for on-demand use ("Retry your request with the ID or ARN of an inference profile"); the inference profile `us.amazon.nova-micro-v1:0` works.
 - **Token counts are synthetic.** 6 input tokens for a 30-character prompt; usage validates the API path, not cost realism.
 - **Persistent mode.** With `EMULATOR_ENDPOINT`, each run uses its own table (`budget-ledger-<run id>`) and client request tokens, so runs neither collide nor depend on earlier state; the tables remain for inspection.
+- **Why the Bedrock traces fail.** The emulator answers Converse with the stub text "No language model runs in this emulator. … generated no text for this request", so traces that assert on generated text cannot pass; token usage and `maxTokens` behave as spec 01 needs.
+
+## Spike D1b (`crates/emulator-validation/tests/spike_d1b.rs`)
+
+Strands `strands` 0.1.0, all four checks passed:
+
+| Question | Result |
+|---|---|
+| Bedrock provider with custom endpoint and CA | Works via `BedrockModel::builder().sdk_config(..)`; stub text, usage 6 in / 39 out |
+| Usage in `AfterModelCallEvent` | `stop_data().message.metadata.usage`; `BeforeModelCallEvent` shows messages, system prompt, tool specs, `max_tokens` 64, projected input tokens 8 |
+| Output cut at `max_tokens` | `MaxTokensError`; its partial message carries usage 8 in / 5 out |
+| Failure after sending (unknown model) | `ModelError`, `AfterModelCallEvent` fires once |
+| Failure before sending (connection refused) | `ModelNetworkError`; strands retries, `AfterModelCallEvent` fires 6 times |
+| Hook error in `BeforeModelCallEvent` | 0 model requests, invocation fails with the hook's message, no `AfterModelCallEvent` |
+| `set_cancel` instead | 0 model requests, `AfterModelCallEvent` fires with no usage, invocation succeeds with the cancel text |
+| Denied sub-agent (agent as tool) | 0 sub-agent requests; orchestrator gets a tool result with status Error and continues (2 orchestrator requests) |
+
+Consequences for the budget plugin are in design 3.4.1 ("Decisions for D6").
