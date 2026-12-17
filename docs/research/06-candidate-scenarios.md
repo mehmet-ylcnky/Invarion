@@ -1,0 +1,65 @@
+# Candidate scenarios beyond 01–07
+
+A review suggested six more simulations (numbered 08–13 in the review) and a sensitivity study. This note records what was done with each. Simulations 02–07 are planned, not implemented, so "already covered" below means covered by the plan.
+
+## Triage
+
+| Suggestion | Decision | Where it goes |
+|---|---|---|
+| Reservation estimation error | **New simulation, narrowed** | Simulation 08 |
+| Fairness and starvation | **Metric, not a simulation** | Spec 01 metrics (R5.10, R5.11, expectation E10); later specs report it too. Priorities and weighted entitlements wait for a need |
+| Burst traffic, correlated demand | **Workload of an existing simulation** | Spec 07: batch fan-out (orchestrator starts 3–5 sub-agents together and waits, see `04-agent-overheads.md`) |
+| Budget replenishment, time windows | **New simulation, later** | Simulation 09 |
+| Ledger contention and scaling | **Analytic estimate, not a simulation** | Section "Ledger scaling" below |
+| Uncooperative or compromised agents | **Security track, not a simulation** | Section "Trust boundary" below; parts belong to specs 03 and 04 |
+| Sensitivity analysis | **Rule for every spec** | Section "Sensitivity" below |
+
+## Simulation 08: reservation estimation error
+
+Question: what does the hard bound cost, and what happens when the ledger's cost estimate is wrong?
+
+Kept:
+
+- **Input-token bound error.** The ledger must bound input tokens before the call. Spec 01's emulator uses the byte length of the serialized request (R8.13); a tokenizer or a tighter bound may under- or over-shoot.
+- **Price-list mismatch.** The computed cost equals the provider's bill only if the ledger's prices match the provider's (`02-system-model.md` §5). Includes a price change during a run.
+- **Reservation policy.** Worst case vs. a quantile of the output length (for example p95) vs. adaptive. Spec 01 expects about 49% slack (E8); this measures how much utilization a soft bound gains and how much it overshoots.
+
+Dropped:
+
+- Missing or delayed usage information: spec 05 (uncertain outcome).
+- Plain underestimation: spec 01's negative control (`estimate.cfg`) already shows it breaks the bound.
+
+Decide after spec 01: if worst-case slack causes few false denials near exhaustion, the reservation-policy part loses most of its value.
+
+## Simulation 09: budget windows and replenishment
+
+Question: can the protocol enforce a budget per hour, day or month instead of a lifetime total?
+
+Interesting parts: reservations open across a window boundary, carry-over vs. discard of unused budget, several windows at once. The invariant changes from `Σ spend ≤ B` to a bound per window, which `02-system-model.md` §9 notes needs different algorithms (Raghavan et al. 2007). Second priority, after 07.
+
+## Ledger scaling (analytic)
+
+The simulation cannot measure ledger throughput: it would return whatever service time it is given. The emulator is not for performance (spec 01 R8.6). A back-of-envelope estimate is enough for now.
+
+- A DynamoDB partition delivers at most 1,000 write units per second, one unit per write of an item up to 1 KB ([DynamoDB partition key design](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html), read 2026-12-17). A single item lives in one partition, so a single-item central ledger has that limit.
+- Each call needs 2 writes (reserve, settle), so the central ledger saturates at about 500 calls/s. A transactional write costs more units, which only matters for top-ups.
+- With a mean call of 16.5 s and short think times, one worker makes at most about 0.06 calls/s, so the limit is reached at roughly 8,000 concurrently active workers.
+- Spec 01's default (50 workers) uses well under 1% of it.
+
+Hierarchical ledgers spread writes over one item per sub-agent and so remove this limit. That is a scaling argument for delegation, but only at thousands of concurrent workers. Measuring it needs real AWS and is deferred until a deployment needs that scale.
+
+## Trust boundary
+
+`02-system-model.md` §3 assumes the enforcement point holds the provider credentials, so agents cannot bypass it. Spec 01's Strands experiment does not implement that: each agent holds its own emulator credentials, and its budget plugin runs in the agent's process.
+
+What this means:
+
+- With client-side enforcement, an agent with credentials can call the model without a reservation. This is true by construction; no simulation is needed to show it.
+- With a gateway that holds the credentials, an agent without credentials cannot reach the model at all. That is the property to build and test.
+- Reusing an old reservation and settling twice are idempotency questions (spec 04). Spending after revocation is an epoch question (spec 03, `NoStaleAdmit`).
+
+Plan: a later security spec with a threat model and a small gateway prototype, tested by showing that an agent without credentials cannot reach the model and that every call through the gateway is reserved. Until then, no report claims a hard limit against untrusted agents.
+
+## Sensitivity
+
+A full factorial over all parameters is too large to read and mostly uninformative. The rule instead: each spec sweeps one parameter at a time around its defaults, and only parameters that its conclusion depends on. Spec 01 does this with the root-latency sweep and the conditional Hierarchical sweep (R6.4). Reservation conservatism is simulation 08.

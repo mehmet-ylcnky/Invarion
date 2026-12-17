@@ -53,7 +53,13 @@ A central counter is a real contender, not a strawman. LLM calls take seconds an
 | 04 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
 | 05 | Uncertain outcome | What if a call times out after it actually succeeded? | planned |
 | 06 | Delegation depth | How do deeper trees and sibling transfers behave? | planned |
-| 07 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, and can spawning be budget-aware? | planned |
+| 07 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, can spawning be budget-aware, and what do batch fan-out bursts do? | planned |
+| 08 | Reservation estimation error | What does worst-case reservation cost, and what if the ledger's token bound or prices are wrong? | planned |
+| 09 | Budget windows and replenishment | Can the limit be enforced per hour, day or month, with reservations open across a window boundary? | planned |
+
+Candidates that were considered and placed elsewhere (fairness, bursts, ledger scaling, untrusted agents) are recorded in `docs/research/06-candidate-scenarios.md`.
+
+**Trust boundary.** The simulations and the Strands experiment assume cooperative agents: the budget plugin runs inside the agent, which holds its own credentials. A hard limit against an agent that ignores the plugin needs a gateway that holds the provider credentials. That is planned as separate security work, and no result here claims it until then.
 
 Results for each simulation will be published under `docs/simulations/<id>/` (report, CSV, summary, presentation).
 
@@ -63,7 +69,7 @@ Later: selected results will be checked against a real AI system (agents run thr
 
 | Path | Contents |
 |---|---|
-| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes |
+| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes, candidate scenarios |
 | `docs/simulations/` | per-simulation reports, data and presentations (added as each one completes) |
 | `formal/` | TLA+ models; the existing `.cfg` files are kept as reference from an earlier exploration |
 | `crates/` | Rust code, added per simulation |
