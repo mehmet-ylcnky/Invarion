@@ -81,7 +81,7 @@ Specifications (requirements, design, tasks) are kept locally under `.kiro/` and
 | Tool | Version used |
 |---|---|
 | Rust | 1.99.1 |
-| OpenJDK + TLA+ tools (`tla2tools.jar`) | 21.0.13 + 1.8.0 |
+| OpenJDK + TLA+ tools (`tla2tools.jar`) | 21.0.13 + TLC2 2026.12.16 (rev 7c00e6c), SANY2 2.2 |
 | AWS Emulator | 1.0.578 |
 | Strands Agents, Rust (`strands`) | 0.1.0 (developer preview, pinned) |
 
