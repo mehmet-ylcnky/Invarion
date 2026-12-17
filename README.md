@@ -1,0 +1,101 @@
+# Invarion
+
+**Local autonomy. Global guarantees.**
+
+A research project on enforcing hard global limits across many autonomous AI agents, starting with one question: can an orchestrator and its sub-agents share an LLM budget in dollars so that it can never be exceeded, without sending every call through one central counter, and is that worth doing?
+
+Status: **planning**. The first simulation is specified and under review. No implementation yet.
+
+## The problem
+
+Each agent may be allowed to spend, yet together they can still exceed what the organization can afford. Local authorization does not imply global safety. Typical cases:
+
+- sub-agents that together spend more than the orchestrator's budget;
+- an agent stuck in a retry loop;
+- a crashed sub-agent whose unused budget nobody can reuse;
+- agents cut off from a central service that must either stop or risk overspending.
+
+The core invariant is `Σ spend ≤ B`. For LLM agents it needs three refinements, which this project models and checks:
+
+| Rule | Meaning |
+|---|---|
+| Hierarchy | an agent's own spend plus what it delegated never exceeds what it was given |
+| Worst-case reservation | a call reserves `input · p_in + max_tokens · p_out` before it runs, and settles at its actual cost after |
+| Epoch-checked reclaim | a revoked agent can no longer spend, so a crashed agent's share can be safely reused |
+
+## Intended outcomes
+
+These are goals, not results. Each simulation report states what was actually shown.
+
+- **Agentic AI users and developers:** a spending limit for a whole team of agents, in tokens or dollars, that an orchestrator can split among its sub-agents, that no agent or retry can exceed, and that recovers the share of an agent that crashes.
+- **AI service providers:** a tested, formally specified way to enforce customer token and cost limits across many agents, sessions and servers without overbilling, plus evidence of when a simple central counter is enough and when it isn't.
+- **Cloud platform engineers:** a governance layer that holds the cloud credentials, so that agents provisioning infrastructure can never collectively exceed a resource or cost budget, even during network failures or after agent crashes, with the guarantees and their assumptions written down.
+
+## Approach
+
+Each simulation follows the same steps:
+
+1. **Theory and expected results** written down before any code.
+2. **Formal model** in TLA+, checked with TLC, including a negative control that must fail.
+3. **Deterministic Rust simulation** comparing four strategies: a central counter, static quotas, hierarchical delegation, and optimistic accounting.
+4. **AWS Emulator validation:** the ledger operations run against DynamoDB and Bedrock Runtime APIs on a local [AWS Emulator](https://github.com/aws/aws-emulator), with no AWS account and no cost. Real agent code drives the calls: [Strands Agents](https://strandsagents.com/) with a budget plugin that reserves before every model call and settles after it.
+5. **Report and a 10-slide presentation**, comparing actual with expected results.
+
+A central counter is a real contender, not a strawman. LLM calls take seconds and a ledger round trip takes milliseconds, so if the central counter wins, that is a valid result. The contribution then has to come from availability and delegation, not speed.
+
+## Plan
+
+| # | Simulation | Question | Status |
+|---|---|---|---|
+| 01 | Central vs local baseline | With no failures, what do central and local enforcement cost and lose? | spec under review |
+| 02 | Network partition | Who can still spend while cut off, and does anyone overspend? | planned |
+| 03 | Sub-agent crash and reclaim | Can a crashed agent's budget be reused safely, even if it was only slow? | planned |
+| 04 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
+| 05 | Uncertain outcome | What if a call times out after it actually succeeded? | planned |
+| 06 | Delegation depth | How do deeper trees and sibling transfers behave? | planned |
+| 07 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, and can spawning be budget-aware? | planned |
+
+Results for each simulation will be published under `docs/simulations/<id>/` (report, CSV, summary, presentation).
+
+Later: selected results will be checked against a real AI system (agents run through a Kiro subscription). That check gets its own plan once the way to connect to it is settled.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes |
+| `docs/simulations/` | per-simulation reports, data and presentations (added as each one completes) |
+| `formal/` | TLA+ models; the existing `.cfg` files are kept as reference from an earlier exploration |
+| `crates/` | Rust code, added per simulation |
+
+Specifications (requirements, design, tasks) are kept locally under `.kiro/` and are not published.
+
+## Toolchain
+
+| Tool | Version used |
+|---|---|
+| Rust | 1.99.1 |
+| OpenJDK + TLA+ tools (`tla2tools.jar`) | 21.0.13 + 1.8.0 |
+| AWS Emulator | 1.0.578 |
+| Strands Agents, Rust (`strands`) | 0.1.0 (developer preview, pinned) |
+
+## Principles
+
+- Deterministic enforcement: an AI model may propose actions, but never decides whether a limit holds.
+- Every guarantee states its assumptions, such as durable ledgers and all spending passing through the enforcement point.
+- Expected results are fixed before running, and refuted expectations are reported.
+- The smallest implementation that answers the question.
+
+## Key references
+
+- Balegas et al. 2015, *Extending Eventually Consistent Cloud Databases for Enforcing Numeric Invariants* (Bounded Counter), arXiv:1503.09052
+- O'Neil 1986, *The Escrow Transactional Method*
+- Bailis et al. 2014, *Coordination Avoidance in Database Systems*
+- Raghavan et al. 2007, *Cloud Control with Distributed Rate Limiting*
+- Lamport, *Specifying Systems* (TLA+)
+
+See `docs/research/01-literature-notes.md` for what has been read and what has not.
+
+## License
+
+To be decided.

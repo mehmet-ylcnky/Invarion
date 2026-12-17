@@ -1,0 +1,6 @@
+/target
+# Kiro specs, steering, skills and MCP settings stay local; results are published under docs/.
+.kiro/
+formal/states/
+formal/*_TTrace_*.tla
+formal/*_TTrace_*.bin
