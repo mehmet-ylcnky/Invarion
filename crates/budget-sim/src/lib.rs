@@ -241,6 +241,8 @@ pub struct RunResult {
     pub admitted: u64,
     /// Σ w over admitted calls.
     pub worst_case_admitted: Money,
+    /// Messages between sub-agent ledgers and the root, each direction counted once (R5.6).
+    pub root_messages: u64,
     /// Time of the last event.
     pub end: Micros,
 }
@@ -273,6 +275,18 @@ enum Event {
     CallEnd { worker: usize },
     /// The settlement reaches the ledger that holds the reservation.
     Settle { ledger: usize, sub: usize, worst_case: Money, actual: Money },
+    /// Hierarchical: a sub-agent's top-up request reaches the root.
+    TopUpAtRoot { sub: usize },
+    /// Hierarchical: the root's grant (possibly 0) reaches the sub-agent.
+    Grant { sub: usize, amount: Money },
+    /// Hierarchical: a sub-agent's 30 s back-off after a zero grant ends.
+    BackoffEnd { sub: usize },
+    /// Optimistic: every sub-agent sends its committed amount to the root.
+    SyncTick,
+    /// Optimistic: a sub-agent's report reaches the root.
+    SyncAtRoot { sub: usize, committed: Money },
+    /// Optimistic: the root's sum of the other sub-agents' reports reaches the sub-agent.
+    SyncReply { sub: usize, others: Money },
 }
 
 /// Heap entry; `seq` breaks ties so runs are deterministic.
@@ -317,6 +331,16 @@ struct Sim<'a> {
     workers: Vec<Worker>,
     /// Index 0 is the root, 1..=K the sub-agents.
     ledgers: Vec<Ledger>,
+    /// Hierarchical, per sub-agent: a top-up request is outstanding.
+    topup_pending: Vec<bool>,
+    /// Hierarchical, per sub-agent: backing off after a zero grant.
+    backing_off: Vec<bool>,
+    /// Hierarchical: granted by the root, not yet received (R4.2).
+    in_flight: Money,
+    /// Optimistic: the root's latest report from each sub-agent.
+    reported: Vec<Money>,
+    /// Optimistic: each sub-agent's view of the others' committed amount.
+    known_others: Vec<Money>,
     out: RunResult,
 }
 
@@ -340,6 +364,11 @@ impl<'a> Sim<'a> {
             queue: BinaryHeap::new(),
             workers,
             ledgers: initial_ledgers(sc, strategy, budget),
+            topup_pending: vec![false; sc.sub_agents],
+            backing_off: vec![false; sc.sub_agents],
+            in_flight: 0,
+            reported: vec![0; sc.sub_agents],
+            known_others: vec![0; sc.sub_agents],
             out: RunResult {
                 scenario: sc.name,
                 strategy,
@@ -349,12 +378,16 @@ impl<'a> Sim<'a> {
                 spent_per_sub: vec![0; sc.sub_agents],
                 admitted: 0,
                 worst_case_admitted: 0,
+                root_messages: 0,
                 end: 0,
             },
         };
         for worker in 0..sim.workers.len() {
             let think = sim.workers[worker].req.think;
             sim.schedule(think, Event::Issue { worker });
+        }
+        if strategy == Strategy::Optimistic {
+            sim.schedule(sc.sync_ms * MS, Event::SyncTick);
         }
         sim
     }
@@ -391,12 +424,38 @@ impl<'a> Sim<'a> {
         }
     }
 
-    fn admits(&self, ledger: usize, worst_case: Money) -> bool {
-        let _ = (ledger, worst_case, self.budget);
+    fn admits(&self, ledger: usize, sub: usize, worst_case: Money) -> bool {
+        let l = &self.ledgers[ledger];
         match self.strategy {
             Strategy::Unconstrained => true,
-            other => unimplemented!("{other:?} admission: spec 01 task B3"),
+            // R3.1–R3.3: the deciding ledger (root for Central) must hold w.
+            Strategy::Central | Strategy::StaticQuota | Strategy::Hierarchical => l.avail >= worst_case,
+            // R3.4: no hard bound; the view of the others may be stale.
+            Strategy::Optimistic => {
+                self.known_others[sub] + l.reserved + l.spent + worst_case <= self.budget
+            }
         }
+    }
+
+    fn root_one_way(&self) -> Micros {
+        self.sc.root_one_way_ms * MS
+    }
+
+    /// Hierarchical (R3.3): ask the root for a top-up when below two maximum
+    /// worst cases, unless a request is outstanding or the sub-agent backs off.
+    fn maybe_request_topup(&mut self, sub: usize) {
+        if self.strategy != Strategy::Hierarchical
+            || self.now >= self.end
+            || self.topup_pending[sub]
+            || self.backing_off[sub]
+            || self.ledgers[sub + 1].avail >= 2 * self.sc.max_worst_case()
+        {
+            return;
+        }
+        self.topup_pending[sub] = true;
+        self.out.root_messages += 1;
+        let l = self.root_one_way();
+        self.schedule(l, Event::TopUpAtRoot { sub });
     }
 
     fn handle(&mut self, event: Event) {
@@ -413,7 +472,10 @@ impl<'a> Sim<'a> {
                 let (sub, req) = (self.workers[worker].sub, self.workers[worker].req);
                 let ledger = self.deciding_ledger(sub);
                 let back = self.one_way();
-                if self.admits(ledger, req.worst_case) {
+                if self.strategy == Strategy::Central {
+                    self.out.root_messages += 2; // admission request and reply
+                }
+                if self.admits(ledger, sub, req.worst_case) {
                     let l = &mut self.ledgers[ledger];
                     l.avail -= req.worst_case;
                     l.reserved += req.worst_case;
@@ -424,6 +486,7 @@ impl<'a> Sim<'a> {
                     let wait = back + self.sc.retry_ms * MS;
                     self.schedule(wait, Event::Issue { worker });
                 }
+                self.maybe_request_topup(sub);
             }
             Event::CallEnd { worker } => {
                 let w = &mut self.workers[worker];
@@ -432,6 +495,9 @@ impl<'a> Sim<'a> {
                 let think = w.req.think;
                 let ledger = self.deciding_ledger(sub);
                 let one_way = self.one_way();
+                if self.strategy == Strategy::Central {
+                    self.out.root_messages += 1; // settlement
+                }
                 self.schedule(
                     one_way,
                     Event::Settle { ledger, sub, worst_case: done.worst_case, actual: done.actual },
@@ -446,16 +512,72 @@ impl<'a> Sim<'a> {
                 self.out.spent += actual;
                 self.out.spent_per_sub[sub] += actual;
             }
+            Event::TopUpAtRoot { sub } => {
+                let size = self.budget / (self.sc.topup_divisor as Money * self.sc.sub_agents as Money);
+                let amount = size.min(self.ledgers[ROOT].avail);
+                self.ledgers[ROOT].avail -= amount;
+                self.in_flight += amount;
+                self.out.root_messages += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::Grant { sub, amount });
+            }
+            Event::Grant { sub, amount } => {
+                self.in_flight -= amount;
+                self.topup_pending[sub] = false;
+                if amount > 0 {
+                    self.ledgers[sub + 1].avail += amount;
+                    self.maybe_request_topup(sub);
+                } else if self.now < self.end {
+                    self.backing_off[sub] = true;
+                    let backoff = self.sc.backoff_ms * MS;
+                    self.schedule(backoff, Event::BackoffEnd { sub });
+                }
+            }
+            Event::BackoffEnd { sub } => {
+                self.backing_off[sub] = false;
+                self.maybe_request_topup(sub);
+            }
+            Event::SyncTick => {
+                if self.now >= self.end {
+                    return;
+                }
+                let l = self.root_one_way();
+                for sub in 0..self.sc.sub_agents {
+                    let own = &self.ledgers[sub + 1];
+                    let committed = own.reserved + own.spent;
+                    self.out.root_messages += 1;
+                    self.schedule(l, Event::SyncAtRoot { sub, committed });
+                }
+                self.schedule(self.sc.sync_ms * MS, Event::SyncTick);
+            }
+            Event::SyncAtRoot { sub, committed } => {
+                self.reported[sub] = committed;
+                let others = self.reported.iter().sum::<Money>() - committed;
+                self.out.root_messages += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::SyncReply { sub, others });
+            }
+            Event::SyncReply { sub, others } => {
+                self.known_others[sub] = others;
+            }
         }
     }
 }
 
 fn initial_ledgers(sc: &Scenario, strategy: Strategy, budget: Money) -> Vec<Ledger> {
-    let ledgers = vec![Ledger::default(); sc.sub_agents + 1];
-    match strategy {
-        Strategy::Unconstrained => {}
-        other => unimplemented!("{other:?} initial budget {budget}: spec 01 task B3"),
+    let k = sc.sub_agents as Money;
+    let mut ledgers = vec![Ledger::default(); sc.sub_agents + 1];
+    // Per sub-agent share; the root keeps the rest, so the total is exactly B.
+    let share = match strategy {
+        Strategy::Unconstrained | Strategy::Optimistic => return ledgers,
+        Strategy::Central => 0,
+        Strategy::StaticQuota => budget / k,
+        Strategy::Hierarchical => (budget - budget * sc.root_reserve_pct as Money / 100) / k,
+    };
+    for l in &mut ledgers[1..] {
+        l.avail = share;
     }
+    ledgers[ROOT].avail = budget - share * k;
     ledgers
 }
 
@@ -489,5 +611,29 @@ mod tests {
         assert_eq!(a.budget, a.spent * 2 / 3);
         assert_eq!(a.spent, a.spent_per_sub.iter().sum::<Money>());
         assert_ne!(a.spent, reference(&sc, 2).spent);
+    }
+
+    #[test]
+    fn every_strategy_runs_and_hard_strategies_stay_within_b() {
+        for sc in [Scenario::uniform(), Scenario::skewed()] {
+            let r = reference(&sc, 1);
+            for s in Strategy::COMPARED {
+                let out = simulate(&sc, s, 1, &r);
+                assert!(out.admitted > 0, "{s:?}");
+                assert_eq!(out.spent, out.spent_per_sub.iter().sum::<Money>());
+                match s {
+                    Strategy::Optimistic => assert!(out.root_messages > 0),
+                    Strategy::StaticQuota => assert_eq!(out.root_messages, 0),
+                    _ => {}
+                }
+                if s != Strategy::Optimistic {
+                    assert!(out.spent <= out.budget, "{s:?} on {}", sc.name);
+                }
+                if s == Strategy::Central {
+                    // Demand is about 1.5 · B, so Central should use nearly all of B.
+                    assert!(out.spent * 100 >= out.budget * 95, "{} of {}", out.spent, out.budget);
+                }
+            }
+        }
     }
 }
