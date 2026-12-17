@@ -98,4 +98,8 @@ See `docs/research/01-literature-notes.md` for what has been read and what has n
 
 ## License
 
-To be decided.
+[PolyForm Noncommercial License 1.0.0](LICENSE), with the required notice in [NOTICE](NOTICE).
+
+You may use, copy, modify and share this work for any noncommercial purpose, including personal study, research, teaching and use by noncommercial organizations. Commercial use is not permitted. For commercial licensing, contact the author.
+
+This is a source-available license, not an OSI-approved open-source license.
