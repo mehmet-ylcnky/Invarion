@@ -3,7 +3,7 @@
 //! Prints one PASS/FAIL line per step; exits non-zero if any step fails.
 //!
 //! Run: cargo test -p emulator-validation --test spike_d1
-//! Model: $BEDROCK_MODEL_ID, default amazon.nova-micro-v1:0.
+//! Model: $BEDROCK_MODEL_ID, default us.amazon.nova-micro-v1:0 (an inference profile; the bare ID is rejected).
 
 use aws_sdk_bedrockruntime::types::{
     ContentBlock, ConversationRole, ConverseStreamOutput, InferenceConfiguration, Message,
@@ -15,15 +15,33 @@ use aws_sdk_dynamodb::types::{
 };
 use emulator_validation::{Emulator, sdk_config};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-const TABLE: &str = "budget-ledger";
+/// This run's table and token prefix, set once in main.
+static TABLE: OnceLock<String> = OnceLock::new();
+static RUN_ID: OnceLock<String> = OnceLock::new();
 const MAX_TOKENS: i32 = 64;
+
+fn table() -> &'static str {
+    TABLE.get().expect("set in main")
+}
+
+/// A client request token unique to this run, so replays on a persistent
+/// emulator never hit a token from an earlier run.
+fn token(name: &str) -> String {
+    format!("spike-d1-{}-{name}", RUN_ID.get().expect("set in main"))
+}
 
 type Res<T> = Result<T, String>;
 
+/// The error with its source chain, without the raw HTTP response the SDK appends.
 fn err<E: std::error::Error>(e: E) -> String {
-    DisplayErrorContext(e).to_string()
+    let full = DisplayErrorContext(e).to_string();
+    match full.find(" (") {
+        Some(i) => full[..i].to_string(),
+        None => full,
+    }
 }
 
 fn n(v: i64) -> AttributeValue {
@@ -35,16 +53,24 @@ fn s(v: &str) -> AttributeValue {
 }
 
 fn main() -> ExitCode {
-    let emu = match Emulator::start() {
+    let emu = match Emulator::connect() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("FAIL start emulator: {e}");
             return ExitCode::FAILURE;
         }
     };
-    println!("emulator on {} (CA {}, log {})", emu.endpoint, emu.ca.display(), emu.log.display());
-    // SAFETY: no other thread exists yet; the Tokio runtime is built after this.
-    unsafe { std::env::set_var("SSL_CERT_FILE", &emu.ca) };
+    let _ = TABLE.set(emu.table());
+    let _ = RUN_ID.set(emu.run_id.clone());
+    match (&emu.ca, &emu.log) {
+        (Some(ca), Some(log)) => {
+            println!("started emulator on {} (CA {}, log {})", emu.endpoint, ca.display(), log.display());
+            // SAFETY: no other thread exists yet; the Tokio runtime is built after this.
+            unsafe { std::env::set_var("SSL_CERT_FILE", ca) };
+        }
+        _ => println!("using running emulator at {} (EMULATOR_ENDPOINT)", emu.endpoint),
+    }
+    println!("table {}", table());
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
     let failures = rt.block_on(run(&emu));
@@ -62,7 +88,7 @@ async fn run(emu: &Emulator) -> usize {
     let config = sdk_config(emu).await;
     let ddb = aws_sdk_dynamodb::Client::new(&config);
     let br = aws_sdk_bedrockruntime::Client::new(&config);
-    let model = std::env::var("BEDROCK_MODEL_ID").unwrap_or_else(|_| "amazon.nova-micro-v1:0".into());
+    let model = std::env::var("BEDROCK_MODEL_ID").unwrap_or_else(|_| "us.amazon.nova-micro-v1:0".into());
 
     let mut failures = 0;
     let mut step = |name: &str, r: Res<String>| match r {
@@ -93,7 +119,7 @@ async fn run(emu: &Emulator) -> usize {
 
 async fn create_table(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
     ddb.create_table()
-        .table_name(TABLE)
+        .table_name(table())
         .attribute_definitions(
             AttributeDefinition::builder()
                 .attribute_name("pk")
@@ -107,7 +133,7 @@ async fn create_table(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
         .await
         .map_err(err)?;
     for _ in 0..30 {
-        let d = ddb.describe_table().table_name(TABLE).send().await.map_err(err)?;
+        let d = ddb.describe_table().table_name(table()).send().await.map_err(err)?;
         if d.table().and_then(|t| t.table_status()) == Some(&TableStatus::Active) {
             return Ok("ACTIVE".into());
         }
@@ -118,7 +144,7 @@ async fn create_table(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
 
 async fn put_ledger(ddb: &aws_sdk_dynamodb::Client, pk: &str, avail: i64) -> Res<()> {
     ddb.put_item()
-        .table_name(TABLE)
+        .table_name(table())
         .item("pk", s(pk))
         .item("avail", n(avail))
         .item("reserved", n(0))
@@ -137,7 +163,7 @@ async fn seed(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
 
 /// (avail, reserved, spent) of one ledger, strongly consistent.
 async fn ledger(ddb: &aws_sdk_dynamodb::Client, pk: &str) -> Res<(i64, i64, i64)> {
-    let got = ddb.get_item().table_name(TABLE).key("pk", s(pk)).consistent_read(true).send().await.map_err(err)?;
+    let got = ddb.get_item().table_name(table()).key("pk", s(pk)).consistent_read(true).send().await.map_err(err)?;
     let item = got.item().ok_or(format!("ledger {pk} missing"))?;
     let num = |k: &str| -> Res<i64> {
         item.get(k)
@@ -154,7 +180,7 @@ async fn reserve(
     w: i64,
 ) -> Result<(), aws_sdk_dynamodb::error::SdkError<aws_sdk_dynamodb::operation::update_item::UpdateItemError>> {
     ddb.update_item()
-        .table_name(TABLE)
+        .table_name(table())
         .key("pk", s(pk))
         .update_expression("SET avail = avail - :w, reserved = reserved + :w")
         .condition_expression("avail >= :w")
@@ -177,7 +203,7 @@ async fn reserve_denied(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
 
 async fn settle(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
     ddb.update_item()
-        .table_name(TABLE)
+        .table_name(table())
         .key("pk", s("root"))
         .update_expression("SET reserved = reserved - :w, spent = spent + :a, avail = avail + :r")
         .expression_attribute_values(":w", n(60))
@@ -197,7 +223,7 @@ async fn top_up(
 ) -> Result<(), aws_sdk_dynamodb::error::SdkError<aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError>> {
     let update = |pk: &str, expr: &str, cond: Option<&str>| {
         let mut u = Update::builder()
-            .table_name(TABLE)
+            .table_name(table())
             .key("pk", s(pk))
             .update_expression(expr)
             .expression_attribute_values(":g", n(g));
@@ -216,8 +242,8 @@ async fn top_up(
 }
 
 async fn top_up_twice(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
-    top_up(ddb, 30, "spike-d1-topup-1").await.map_err(err)?;
-    top_up(ddb, 30, "spike-d1-topup-1").await.map_err(|e| format!("replay with the same token failed: {}", err(e)))?;
+    top_up(ddb, 30, &token("topup-1")).await.map_err(err)?;
+    top_up(ddb, 30, &token("topup-1")).await.map_err(|e| format!("replay with the same token failed: {}", err(e)))?;
     let (root, child) = (ledger(ddb, "root").await?, ledger(ddb, "child").await?);
     if root.0 == 30 && child.0 == 30 {
         Ok(format!("root avail {}, child avail {}", root.0, child.0))
@@ -227,7 +253,7 @@ async fn top_up_twice(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
 }
 
 async fn top_up_too_big(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
-    match top_up(ddb, 1_000, "spike-d1-topup-2").await {
+    match top_up(ddb, 1_000, &token("topup-2")).await {
         Ok(()) => Err("transaction applied although root avail < 1000".into()),
         Err(e) if e.as_service_error().is_some_and(|s| s.is_transaction_canceled_exception()) => {
             let child = ledger(ddb, "child").await?;
@@ -238,7 +264,7 @@ async fn top_up_too_big(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
 }
 
 async fn scan(ddb: &aws_sdk_dynamodb::Client) -> Res<String> {
-    let items = ddb.scan().table_name(TABLE).consistent_read(true).send().await.map_err(err)?.items.unwrap_or_default();
+    let items = ddb.scan().table_name(table()).consistent_read(true).send().await.map_err(err)?.items.unwrap_or_default();
     let total: i64 = items
         .iter()
         .flat_map(|i| ["avail", "reserved", "spent"].map(|k| i.get(k).and_then(|v| v.as_n().ok()).and_then(|v| v.parse::<i64>().ok())))
