@@ -46,6 +46,8 @@ pub struct Scenario {
     /// One-way latency L between a sub-agent ledger and the root (R3.5).
     pub root_one_way_ms: u64,
     pub duration_ms: u64,
+    /// B = floor(D · num / den); default 2/3, i.e. D/B = 1.5 (R2.4, R6.4).
+    pub budget_fraction: (Money, Money),
     /// Hierarchical: share of B the root keeps (R3.3).
     pub root_reserve_pct: u64,
     /// Hierarchical: a top-up is B / (topup_divisor · K) (R3.3).
@@ -74,6 +76,7 @@ impl Scenario {
             local_rtt_ms: 1,
             root_one_way_ms: 20,
             duration_ms: 900_000,
+            budget_fraction: (2, 3),
             root_reserve_pct: 50,
             topup_divisor: 4,
             backoff_ms: 30_000,
@@ -225,7 +228,7 @@ pub struct Reference {
     pub spent: Money,
     /// D_i per sub-agent, for the fairness metric (R5.10).
     pub spent_per_sub: Vec<Money>,
-    /// `floor(D · 2 / 3)`.
+    /// `floor(D · 2 / 3)` by default; see `Scenario::budget_fraction`.
     pub budget: Money,
 }
 
@@ -267,6 +270,16 @@ pub struct RunResult {
     pub fairness_shortfall: Money,
     /// Sub-agents whose shortfall exceeds one maximum worst case (R5.10).
     pub unfair_sub_agents: u64,
+    /// Central: request and reply messages of denied attempts (R5.12).
+    pub denied_attempt_messages: u64,
+    /// First denial with B − committed < w; the run duration if none (R5.13).
+    pub exhaustion: Micros,
+    /// Longest false-starvation period per sub-agent, index 0 = rank 1 (R5.14).
+    pub false_starvation_max: Vec<Micros>,
+    /// Sub-agents whose shortfall exceeds 10% of their entitlement (R5.15).
+    pub unfair_sub_agents_relative: u64,
+    /// Jain's index over entitlement satisfaction (R5.16).
+    pub jain_index: f64,
     /// Time of the last event.
     pub end: Micros,
 }
@@ -275,7 +288,7 @@ pub struct RunResult {
 pub fn reference(sc: &Scenario, seed: u64) -> Reference {
     let r = Sim::new(sc, Strategy::Unconstrained, seed, 0).run();
     Reference {
-        budget: r.spent * 2 / 3,
+        budget: r.spent * sc.budget_fraction.0 / sc.budget_fraction.1,
         spent: r.spent,
         spent_per_sub: r.spent_per_sub,
     }
@@ -284,24 +297,43 @@ pub fn reference(sc: &Scenario, seed: u64) -> Reference {
 /// Runs one strategy on one seed with the budget of that seed's reference run.
 pub fn simulate(sc: &Scenario, strategy: Strategy, seed: u64, reference: &Reference) -> RunResult {
     let mut out = Sim::new(sc, strategy, seed, reference.budget).run();
-    (out.fairness_shortfall, out.unfair_sub_agents) = fairness(sc, reference, &out.spent_per_sub);
+    let f = fairness(sc, reference, &out.spent_per_sub);
+    out.fairness_shortfall = f.shortfall;
+    out.unfair_sub_agents = f.unfair;
+    out.unfair_sub_agents_relative = f.unfair_relative;
+    out.jain_index = f.jain_index;
     out
 }
 
-/// R5.10: entitlement min(D_i, B/K). A shortfall up to one worst case is the
-/// last reservation that no longer fits, not unfair treatment.
-fn fairness(sc: &Scenario, reference: &Reference, spent_per_sub: &[Money]) -> (Money, u64) {
+#[derive(Debug, PartialEq)]
+struct Fairness {
+    shortfall: Money,
+    unfair: u64,
+    unfair_relative: u64,
+    jain_index: f64,
+}
+
+/// R5.10, R5.15, R5.16 against the entitlement min(D_i, B/K). A shortfall up
+/// to one worst case is the last reservation that no longer fits, not unfair
+/// treatment; the relative count uses 10% of the entitlement instead.
+fn fairness(sc: &Scenario, reference: &Reference, spent_per_sub: &[Money]) -> Fairness {
     let guaranteed = reference.budget / sc.sub_agents as Money;
-    let mut total = 0;
-    let mut unfair = 0;
+    let mut f = Fairness { shortfall: 0, unfair: 0, unfair_relative: 0, jain_index: 1.0 };
+    let (mut sum, mut sum_sq) = (0.0, 0.0);
     for (d_i, x_i) in reference.spent_per_sub.iter().zip(spent_per_sub) {
-        let shortfall = ((*d_i).min(guaranteed) - x_i).max(0);
-        total += shortfall;
-        if shortfall > sc.max_worst_case() {
-            unfair += 1;
-        }
+        let entitled = (*d_i).min(guaranteed);
+        let shortfall = (entitled - x_i).max(0);
+        f.shortfall += shortfall;
+        f.unfair += u64::from(shortfall > sc.max_worst_case());
+        f.unfair_relative += u64::from(shortfall * 10 > entitled);
+        let r = if entitled == 0 { 1.0 } else { (*x_i as f64 / entitled as f64).min(1.0) };
+        sum += r;
+        sum_sq += r * r;
     }
-    (total, unfair)
+    if sum_sq > 0.0 {
+        f.jain_index = sum * sum / (spent_per_sub.len() as f64 * sum_sq);
+    }
+    f
 }
 
 impl RunResult {
@@ -314,6 +346,7 @@ impl RunResult {
         let secs = |t: Micros| t as f64 / 1e6;
         let b = self.budget as f64;
         let starved = |i: usize| self.starvation_max.get(i).map_or(0.0, |t| secs(*t));
+        let false_starved = |i: usize| self.false_starvation_max.get(i).map_or(0.0, |t| secs(*t));
         vec![
             ("overshoot_usd", usd(self.overshoot)),
             ("utilization", ratio(self.spent.min(self.budget) as f64, b)),
@@ -338,6 +371,16 @@ impl RunResult {
             ("starvation_s_rank_first", starved(0)),
             ("starvation_s_rank_last", starved(self.starvation_max.len().saturating_sub(1))),
             ("starvation_s_max", self.starvation_max.iter().max().map_or(0.0, |t| secs(*t))),
+            (
+                "admission_messages_per_call",
+                ratio((self.root_messages - self.denied_attempt_messages) as f64, self.admitted as f64),
+            ),
+            ("exhaustion_s", secs(self.exhaustion)),
+            ("false_starvation_s_rank_first", false_starved(0)),
+            ("false_starvation_s_rank_last", false_starved(self.false_starvation_max.len().saturating_sub(1))),
+            ("false_starvation_s_max", self.false_starvation_max.iter().max().map_or(0.0, |t| secs(*t))),
+            ("unfair_sub_agents_relative", self.unfair_sub_agents_relative as f64),
+            ("jain_index", self.jain_index),
             ("spent_usd", usd(self.spent)),
             ("admitted", self.admitted as f64),
         ]
@@ -457,6 +500,8 @@ struct Sim<'a> {
     open_slack: Money,
     /// Per sub-agent: start of the current starvation period (R5.11).
     starving_since: Vec<Option<Micros>>,
+    /// Per sub-agent: start of the current false-starvation period (R5.14).
+    false_starving_since: Vec<Option<Micros>>,
     /// Requests admitted per worker, in order; lets tests check common random numbers.
     #[cfg(test)]
     admitted_log: Vec<Vec<Request>>,
@@ -497,6 +542,7 @@ impl<'a> Sim<'a> {
             known_others: vec![0; sc.sub_agents],
             open_slack: 0,
             starving_since: vec![None; sc.sub_agents],
+            false_starving_since: vec![None; sc.sub_agents],
             #[cfg(test)]
             admitted_log: vec![Vec::new(); sc.workers()],
             out: RunResult {
@@ -524,6 +570,11 @@ impl<'a> Sim<'a> {
                 starvation_max: vec![0; sc.sub_agents],
                 fairness_shortfall: 0,
                 unfair_sub_agents: 0,
+                denied_attempt_messages: 0,
+                exhaustion: Micros::MAX,
+                false_starvation_max: vec![0; sc.sub_agents],
+                unfair_sub_agents_relative: 0,
+                jain_index: 1.0,
                 end: 0,
             },
         };
@@ -582,6 +633,10 @@ impl<'a> Sim<'a> {
                 *longest = (*longest).max(self.end.saturating_sub(*since));
             }
         }
+        for sub in 0..self.sc.sub_agents {
+            self.end_false_starvation(sub, self.end);
+        }
+        self.out.exhaustion = self.out.exhaustion.min(self.end);
         self.out.end = self.now;
     }
 
@@ -651,11 +706,11 @@ impl<'a> Sim<'a> {
 
     /// R5.3, R5.4: a denial is false if, globally, `B − committed ≥ w`, and
     /// early if also `B − committed ≥ 0.1 · B`. Counted per attempt and per request.
-    fn record_if_false_denial(&mut self, worker: usize, worst_case: Money) {
+    fn record_if_false_denial(&mut self, worker: usize, worst_case: Money) -> bool {
         let committed: Money = self.ledgers.iter().map(|l| l.reserved + l.spent).sum();
         let free = self.budget - committed;
         if free < worst_case {
-            return;
+            return false;
         }
         let early = free * 10 >= self.budget;
         self.out.false_denials += 1;
@@ -670,6 +725,15 @@ impl<'a> Sim<'a> {
         if early && !w.early_false_denied {
             w.early_false_denied = true;
             self.out.requests_early_false_denied += 1;
+        }
+        true
+    }
+
+    /// Ends a false-starvation period of `sub` at `now`, if one is open (R5.14).
+    fn end_false_starvation(&mut self, sub: usize, now: Micros) {
+        if let Some(since) = self.false_starving_since[sub].take() {
+            let longest = &mut self.out.false_starvation_max[sub];
+            *longest = (*longest).max(now.saturating_sub(since));
         }
     }
 
@@ -731,10 +795,21 @@ impl<'a> Sim<'a> {
                         let longest = &mut self.out.starvation_max[sub];
                         *longest = (*longest).max(now - since);
                     }
+                    self.end_false_starvation(sub, now);
                     self.schedule(back + req.duration, Event::CallEnd { worker });
                 } else {
                     self.out.denials += 1;
-                    self.record_if_false_denial(worker, req.worst_case);
+                    if self.strategy == Strategy::Central {
+                        self.out.denied_attempt_messages += 2;
+                    }
+                    if self.record_if_false_denial(worker, req.worst_case) {
+                        if self.false_starving_since[sub].is_none() {
+                            self.false_starving_since[sub] = Some(now);
+                        }
+                    } else {
+                        self.end_false_starvation(sub, now);
+                        self.out.exhaustion = self.out.exhaustion.min(now);
+                    }
                     if self.starving_since[sub].is_none() {
                         self.starving_since[sub] = Some(now);
                     }
@@ -1060,6 +1135,19 @@ mod tests {
         let slack = (r.worst_case - r.actual) as f64 / r.actual as f64;
         assert!((m["slack_ratio"] - slack).abs() < 1e-12);
         assert!((m["governance_overhead"] - 41_000.0 / r.duration as f64).abs() < 1e-12);
+        assert_eq!(m["admission_messages_per_call"], 3.0);
+        assert_eq!(m["exhaustion_s"], sim.end as f64 / 1e6); // never exhausted
+    }
+
+    /// R5.12: denied Central attempts cost messages that the admission-only count leaves out.
+    #[test]
+    fn central_denied_attempts_are_counted_separately() {
+        let sc = two_subs();
+        let mut sim = Sim::new(&sc, Strategy::Central, 1, 50_000);
+        sim.workers[0].req = req(60_000, 40_000);
+        sim.handle(Event::Decide { worker: 0 }); // denied, not false: 50,000 < 60,000
+        assert_eq!((sim.out.root_messages, sim.out.denied_attempt_messages), (2, 2));
+        assert_eq!(sim.out.exhaustion, 0);
     }
 
     /// R5.3, R5.4, R5.9, R5.11 on a hand-built trace.
@@ -1083,6 +1171,10 @@ mod tests {
         assert_eq!((o.requests, o.requests_false_denied, o.requests_early_false_denied), (2, 1, 1));
         assert_eq!(o.peak_slack, 20_000);
         assert_eq!(o.root_messages, 0);
+        // False starvation of sub-agent 0: from the false denial at 1 s to the
+        // denial at 11 s that is not false, which is also the exhaustion time.
+        assert_eq!(o.false_starvation_max, vec![10_000_000, 0]);
+        assert_eq!(o.exhaustion, 11_000_000);
 
         // Sub-agent 0 starves from its first denial (1 s) to its next admission (16 s).
         sim.ledgers[1].avail = 60_000;
@@ -1140,15 +1232,21 @@ mod tests {
         assert!(!sim.admits(2, 1, 84_001));
     }
 
-    /// R5.10 by hand.
+    /// R5.10, R5.15, R5.16 by hand.
     #[test]
     fn fairness_shortfall_by_hand() {
         let sc = two_subs(); // max worst case 54,720
         let r = Reference { spent: 0, spent_per_sub: vec![80_000, 20_000], budget: 100_000 };
-        // Entitled min(80,000, 50,000) and 20,000; got 40,000 and 20,000.
-        assert_eq!(fairness(&sc, &r, &[40_000, 20_000]), (10_000, 0));
+        // Entitled min(80,000, 50,000) and 20,000; got 40,000 and 20,000:
+        // shortfall 10,000 < one worst case, but > 10% of 50,000.
+        let f = fairness(&sc, &r, &[40_000, 20_000]);
+        assert_eq!((f.shortfall, f.unfair, f.unfair_relative), (10_000, 0, 1));
+        // Jain over r = (0.8, 1.0): 1.8² / (2 · 1.64)
+        assert!((f.jain_index - 3.24 / 3.28).abs() < 1e-12);
         let r = Reference { spent: 0, spent_per_sub: vec![200_000, 200_000], budget: 200_000 };
-        // Entitled 100,000 each; sub-agent 0 got nothing: 100,000 > one worst case.
-        assert_eq!(fairness(&sc, &r, &[0, 100_000]), (100_000, 1));
+        // Entitled 100,000 each; sub-agent 0 got nothing.
+        let f = fairness(&sc, &r, &[0, 100_000]);
+        assert_eq!((f.shortfall, f.unfair, f.unfair_relative), (100_000, 1, 1));
+        assert!((f.jain_index - 0.5).abs() < 1e-12);
     }
 }
