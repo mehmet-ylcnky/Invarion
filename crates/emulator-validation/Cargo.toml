@@ -35,3 +35,7 @@ harness = false
 [[test]]
 name = "plugin"
 harness = false
+
+[[test]]
+name = "strands"
+harness = false
