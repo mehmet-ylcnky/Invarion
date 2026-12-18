@@ -27,3 +27,7 @@ harness = false
 [[test]]
 name = "ledger"
 harness = false
+
+[[test]]
+name = "llm"
+harness = false

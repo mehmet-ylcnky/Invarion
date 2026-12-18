@@ -43,7 +43,7 @@ pub enum TopUp {
     SourceShort,
 }
 
-fn err<E: std::error::Error>(e: E) -> String {
+pub(crate) fn err<E: std::error::Error>(e: E) -> String {
     let full = DisplayErrorContext(e).to_string();
     // Drop the raw HTTP response the SDK appends.
     full.find(" (").map_or(full.clone(), |i| full[..i].to_string())
