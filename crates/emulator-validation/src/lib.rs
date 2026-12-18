@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub mod ledger;
 pub mod llm;
+pub mod strands_plugin;
 
 /// For a test binary with its own `main`: connects to (or starts) the emulator,
 /// trusts its CA, then builds the multi-threaded runtime. The order matters:
