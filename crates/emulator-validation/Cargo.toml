@@ -23,3 +23,7 @@ harness = false
 [[test]]
 name = "spike_d1b"
 harness = false
+
+[[test]]
+name = "ledger"
+harness = false

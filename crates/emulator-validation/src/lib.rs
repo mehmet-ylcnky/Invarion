@@ -11,6 +11,49 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+pub mod ledger;
+
+/// For a test binary with its own `main`: connects to (or starts) the emulator,
+/// trusts its CA, then builds the multi-threaded runtime. The order matters:
+/// `SSL_CERT_FILE` is set while this is still the only thread.
+pub fn setup() -> Result<(Emulator, tokio::runtime::Runtime), String> {
+    let emu = Emulator::connect()?;
+    if let Some(ca) = &emu.ca {
+        // SAFETY: called from main before any other thread exists.
+        unsafe { std::env::set_var("SSL_CERT_FILE", ca) };
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    Ok((emu, rt))
+}
+
+/// PASS/FAIL lines for a test binary; `exit_code()` fails if any check failed.
+#[derive(Default)]
+pub struct Checks {
+    failures: usize,
+}
+
+impl Checks {
+    pub fn check(&mut self, name: &str, result: Result<String, String>) {
+        match result {
+            Ok(detail) => println!("PASS {name}: {detail}"),
+            Err(detail) => {
+                self.failures += 1;
+                println!("FAIL {name}: {detail}");
+            }
+        }
+    }
+
+    pub fn exit_code(&self, suite: &str) -> std::process::ExitCode {
+        if self.failures == 0 {
+            println!("{suite}: all checks passed");
+            std::process::ExitCode::SUCCESS
+        } else {
+            println!("{suite}: {} check(s) failed", self.failures);
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// An emulator to run against: either a child process this harness started
 /// (stopped when dropped) or one already running at `$EMULATOR_ENDPOINT` (left running).
 pub struct Emulator {

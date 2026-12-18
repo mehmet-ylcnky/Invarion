@@ -5,6 +5,9 @@
 //! Run: cargo test -p emulator-validation --test spike_d1
 //! Model: $BEDROCK_MODEL_ID, default us.amazon.nova-micro-v1:0 (an inference profile; the bare ID is rejected).
 
+// The spike returns SDK errors as-is to inspect service error kinds; their size does not matter here.
+#![allow(clippy::result_large_err)]
+
 use aws_sdk_bedrockruntime::types::{
     ContentBlock, ConversationRole, ConverseStreamOutput, InferenceConfiguration, Message,
 };
