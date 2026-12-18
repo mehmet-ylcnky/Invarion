@@ -15,6 +15,8 @@ pub type Micros = u64;
 pub type Money = i64;
 
 pub const MS: Micros = 1_000;
+/// Interval of the budget timeline in `RunResult::timeline`.
+pub const TIMELINE_STEP: Micros = 10_000 * MS;
 const ROOT: usize = 0;
 
 // ---------------------------------------------------------------------------
@@ -281,7 +283,46 @@ pub struct RunResult {
     /// Jain's index over entitlement satisfaction (R5.16).
     pub jain_index: f64,
     /// Time of the last event.
+    /// (Σ spent, committed) every `TIMELINE_STEP`, from time 0 to the run's duration.
+    pub timeline: Vec<(Money, Money)>,
+    /// Entitlement min(D_i, B/K) per sub-agent (R5.10), index 0 = rank 1.
+    pub entitlement_per_sub: Vec<Money>,
+    /// Largest possible worst case of one call; the unit of the budget-scale metrics.
+    pub max_worst_case: Money,
     pub end: Micros,
+}
+
+/// Event log of one run, for the presentation's replay. The metrics do not use it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    /// Every admitted call, in admission order.
+    pub calls: Vec<TraceCall>,
+    /// Every request that was denied at least once, from its first denial to its admission (or the run's end).
+    pub waits: Vec<TraceWait>,
+    /// Hierarchical: grants above 0 as they reach the sub-agent: (sub-agent, time, amount).
+    pub grants: Vec<(usize, Micros, Money)>,
+    /// `avail` of every ledger at time 0; index 0 is the root.
+    pub initial_avail: Vec<Money>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceCall {
+    pub worker: usize,
+    /// When the deciding ledger reserved `worst_case`.
+    pub admitted: Micros,
+    /// When the settlement reached that ledger.
+    pub settled: Micros,
+    pub worst_case: Money,
+    pub actual: Money,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceWait {
+    pub worker: usize,
+    pub start: Micros,
+    pub end: Micros,
+    pub denials: u32,
+    pub false_denials: u32,
 }
 
 /// Runs the unconstrained reference for `seed` and derives B (R2.4).
@@ -296,12 +337,27 @@ pub fn reference(sc: &Scenario, seed: u64) -> Reference {
 
 /// Runs one strategy on one seed with the budget of that seed's reference run.
 pub fn simulate(sc: &Scenario, strategy: Strategy, seed: u64, reference: &Reference) -> RunResult {
-    let mut out = Sim::new(sc, strategy, seed, reference.budget).run();
+    with_fairness(sc, reference, Sim::new(sc, strategy, seed, reference.budget).run())
+}
+
+/// `simulate`, plus the run's event log. Tracing does not change the run.
+pub fn simulate_traced(sc: &Scenario, strategy: Strategy, seed: u64, reference: &Reference) -> (RunResult, Trace) {
+    let mut sim = Sim::new(sc, strategy, seed, reference.budget);
+    sim.trace = Some(Trace { initial_avail: sim.ledgers.iter().map(|l| l.avail).collect(), ..Trace::default() });
+    while sim.step() {}
+    sim.finish();
+    let trace = sim.trace.take().unwrap_or_default();
+    (with_fairness(sc, reference, sim.out), trace)
+}
+
+fn with_fairness(sc: &Scenario, reference: &Reference, mut out: RunResult) -> RunResult {
     let f = fairness(sc, reference, &out.spent_per_sub);
     out.fairness_shortfall = f.shortfall;
     out.unfair_sub_agents = f.unfair;
     out.unfair_sub_agents_relative = f.unfair_relative;
     out.jain_index = f.jain_index;
+    let guaranteed = reference.budget / sc.sub_agents as Money;
+    out.entitlement_per_sub = reference.spent_per_sub.iter().map(|d| (*d).min(guaranteed)).collect();
     out
 }
 
@@ -383,6 +439,9 @@ impl RunResult {
             ("jain_index", self.jain_index),
             ("spent_usd", usd(self.spent)),
             ("admitted", self.admitted as f64),
+            // Budget scale in units of the largest possible call, so results compare across budgets.
+            ("budget_max_calls", ratio(b, self.max_worst_case as f64)),
+            ("overshoot_max_calls", ratio(self.overshoot as f64, self.max_worst_case as f64)),
         ]
     }
 }
@@ -473,6 +532,10 @@ struct Worker {
     attempted: bool,
     false_denied: bool,
     early_false_denied: bool,
+    /// Tracing: index of this worker's open call in `Trace::calls`.
+    open_call: Option<usize>,
+    /// Tracing: index of this worker's open wait in `Trace::waits`.
+    open_wait: Option<usize>,
 }
 
 struct Sim<'a> {
@@ -498,6 +561,8 @@ struct Sim<'a> {
     known_others: Vec<Money>,
     /// Σ (w − a) over open reservations (R5.9).
     open_slack: Money,
+    /// Next timeline sample time.
+    next_sample: Micros,
     /// Per sub-agent: start of the current starvation period (R5.11).
     starving_since: Vec<Option<Micros>>,
     /// Per sub-agent: start of the current false-starvation period (R5.14).
@@ -505,6 +570,8 @@ struct Sim<'a> {
     /// Requests admitted per worker, in order; lets tests check common random numbers.
     #[cfg(test)]
     admitted_log: Vec<Vec<Request>>,
+    /// Event log, recorded only by `simulate_traced`.
+    trace: Option<Trace>,
     out: RunResult,
 }
 
@@ -522,6 +589,8 @@ impl<'a> Sim<'a> {
                     attempted: false,
                     false_denied: false,
                     early_false_denied: false,
+                    open_call: None,
+                    open_wait: None,
                 });
             }
         }
@@ -541,10 +610,12 @@ impl<'a> Sim<'a> {
             reported: vec![0; sc.sub_agents],
             known_others: vec![0; sc.sub_agents],
             open_slack: 0,
+            next_sample: 0,
             starving_since: vec![None; sc.sub_agents],
             false_starving_since: vec![None; sc.sub_agents],
             #[cfg(test)]
             admitted_log: vec![Vec::new(); sc.workers()],
+            trace: None,
             out: RunResult {
                 scenario: sc.name,
                 strategy,
@@ -575,6 +646,9 @@ impl<'a> Sim<'a> {
                 false_starvation_max: vec![0; sc.sub_agents],
                 unfair_sub_agents_relative: 0,
                 jain_index: 1.0,
+                timeline: Vec::new(),
+                entitlement_per_sub: Vec::new(),
+                max_worst_case: sc.max_worst_case(),
                 end: 0,
             },
         };
@@ -611,6 +685,8 @@ impl<'a> Sim<'a> {
         let Some(next) = self.queue.pop() else {
             return false;
         };
+        // The state before this event is the state at every sample time up to it.
+        self.sample_until(next.at);
         self.now = next.at;
         self.handle(next.event);
         if self.is_hard() {
@@ -619,7 +695,17 @@ impl<'a> Sim<'a> {
         true
     }
 
+    /// Records (spent, committed) at every timeline sample time ≤ `t` and ≤ the run's end.
+    fn sample_until(&mut self, t: Micros) {
+        while self.next_sample <= t.min(self.end) {
+            let committed = self.ledgers.iter().map(|l| l.reserved + l.spent).sum();
+            self.out.timeline.push((self.out.spent, committed));
+            self.next_sample += TIMELINE_STEP;
+        }
+    }
+
     fn finish(&mut self) {
+        self.sample_until(self.end);
         if self.is_hard() {
             self.check_conservation();
         }
@@ -635,6 +721,14 @@ impl<'a> Sim<'a> {
         }
         for sub in 0..self.sc.sub_agents {
             self.end_false_starvation(sub, self.end);
+        }
+        // Waits still open run to the end of the run, like starvation periods.
+        if let Some(t) = &mut self.trace {
+            for w in &mut self.workers {
+                if let Some(i) = w.open_wait.take() {
+                    t.waits[i].end = self.end.max(t.waits[i].start);
+                }
+            }
         }
         self.out.exhaustion = self.out.exhaustion.min(self.end);
         self.out.end = self.now;
@@ -791,6 +885,20 @@ impl<'a> Sim<'a> {
                     self.out.peak_slack = self.out.peak_slack.max(self.open_slack);
                     #[cfg(test)]
                     self.admitted_log[worker].push(req);
+                    if let Some(t) = &mut self.trace {
+                        let w = &mut self.workers[worker];
+                        if let Some(i) = w.open_wait.take() {
+                            t.waits[i].end = now;
+                        }
+                        w.open_call = Some(t.calls.len());
+                        t.calls.push(TraceCall {
+                            worker,
+                            admitted: now,
+                            settled: 0,
+                            worst_case: req.worst_case,
+                            actual: req.actual,
+                        });
+                    }
                     if let Some(since) = self.starving_since[sub].take() {
                         let longest = &mut self.out.starvation_max[sub];
                         *longest = (*longest).max(now - since);
@@ -802,7 +910,17 @@ impl<'a> Sim<'a> {
                     if self.strategy == Strategy::Central {
                         self.out.denied_attempt_messages += 2;
                     }
-                    if self.record_if_false_denial(worker, req.worst_case) {
+                    let is_false = self.record_if_false_denial(worker, req.worst_case);
+                    if let Some(t) = &mut self.trace {
+                        let w = &mut self.workers[worker];
+                        let i = *w.open_wait.get_or_insert_with(|| {
+                            t.waits.push(TraceWait { worker, start: now, end: now, denials: 0, false_denials: 0 });
+                            t.waits.len() - 1
+                        });
+                        t.waits[i].denials += 1;
+                        t.waits[i].false_denials += u32::from(is_false);
+                    }
+                    if is_false {
                         if self.false_starving_since[sub].is_none() {
                             self.false_starving_since[sub] = Some(now);
                         }
@@ -835,6 +953,11 @@ impl<'a> Sim<'a> {
                     one_way,
                     Event::Settle { ledger, sub, worst_case: done.worst_case, actual: done.actual },
                 );
+                if let Some(t) = &mut self.trace
+                    && let Some(i) = self.workers[worker].open_call.take()
+                {
+                    t.calls[i].settled = self.now + one_way;
+                }
                 self.schedule(think, Event::Issue { worker });
             }
             Event::Settle { ledger, sub, worst_case, actual } => {
@@ -860,6 +983,9 @@ impl<'a> Sim<'a> {
                 self.topup_pending[sub] = false;
                 if amount > 0 {
                     self.ledgers[sub + 1].avail += amount;
+                    if let Some(t) = &mut self.trace {
+                        t.grants.push((sub, self.now, amount));
+                    }
                     self.maybe_request_topup(sub);
                 } else if self.now < self.end {
                     self.backing_off[sub] = true;
@@ -1248,5 +1374,60 @@ mod tests {
         let f = fairness(&sc, &r, &[0, 100_000]);
         assert_eq!((f.shortfall, f.unfair, f.unfair_relative), (100_000, 1, 1));
         assert!((f.jain_index - 0.5).abs() < 1e-12);
+    }
+
+    /// The timeline has one sample every 10 s from 0 to 900 s; spend never falls,
+    /// committed never exceeds B for a hard strategy, and entitlements match R5.10.
+    #[test]
+    fn timeline_and_entitlements() {
+        let sc = Scenario::skewed();
+        let r = reference(&sc, 2);
+        for s in Strategy::COMPARED {
+            let out = simulate(&sc, s, 2, &r);
+            assert_eq!(out.timeline.len(), 91, "{s:?}");
+            assert_eq!(out.timeline[0], (0, 0));
+            assert!(out.timeline.windows(2).all(|w| w[0].0 <= w[1].0), "{s:?}: spend fell");
+            assert!(out.timeline.iter().all(|(spent, committed)| spent <= committed));
+            assert!(out.timeline.last().is_some_and(|(spent, _)| *spent <= out.spent));
+            if s != Strategy::Optimistic {
+                assert!(out.timeline.iter().all(|(_, committed)| *committed <= out.budget), "{s:?}");
+            }
+            let guaranteed = r.budget / sc.sub_agents as Money;
+            assert_eq!(out.entitlement_per_sub, r.spent_per_sub.iter().map(|d| (*d).min(guaranteed)).collect::<Vec<_>>());
+        }
+    }
+
+    /// Tracing changes nothing, and the trace adds up to the run's totals.
+    #[test]
+    fn trace_matches_the_run() {
+        for sc in [Scenario::uniform(), Scenario::skewed()] {
+            let r = reference(&sc, 1);
+            for s in Strategy::COMPARED {
+                let (out, t) = simulate_traced(&sc, s, 1, &r);
+                assert_eq!(out, simulate(&sc, s, 1, &r), "{s:?}");
+                assert_eq!(t.calls.len() as u64, out.admitted, "{s:?}");
+                assert_eq!(t.calls.iter().map(|c| c.actual).sum::<Money>(), out.spent, "{s:?}");
+                assert!(t.calls.iter().all(|c| c.admitted < c.settled && c.actual <= c.worst_case), "{s:?}");
+                assert!(t.calls.windows(2).all(|p| p[0].admitted <= p[1].admitted), "{s:?}");
+                assert_eq!(t.waits.iter().map(|w| u64::from(w.denials)).sum::<u64>(), out.denials, "{s:?}");
+                assert_eq!(t.waits.iter().map(|w| u64::from(w.false_denials)).sum::<u64>(), out.false_denials);
+                // A wait can start just after the run's end: a request issued before it is decided one trip later.
+                assert!(t.waits.iter().all(|w| w.start <= w.end), "{s:?}");
+                assert_eq!(t.initial_avail.iter().sum::<Money>(), if s == Strategy::Optimistic { 0 } else { out.budget });
+                // Hierarchical starts sub-agents at half their share, so it always tops up.
+                assert_eq!(!t.grants.is_empty(), s == Strategy::Hierarchical, "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn budget_scale_metrics_use_the_largest_call() {
+        let sc = Scenario::skewed();
+        let r = reference(&sc, 1);
+        let out = simulate(&sc, Strategy::Central, 1, &r);
+        let m: std::collections::HashMap<_, _> = out.metrics().into_iter().collect();
+        assert_eq!(sc.max_worst_case(), 8_000 * 3 + 2_048 * 15);
+        assert!((m["budget_max_calls"] - r.budget as f64 / sc.max_worst_case() as f64).abs() < 1e-9);
+        assert_eq!(m["overshoot_max_calls"], 0.0);
     }
 }

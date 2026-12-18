@@ -4,3 +4,14 @@
 formal/states/
 formal/*_TTrace_*.tla
 formal/*_TTrace_*.bin
+formal/**/*_TTrace_*.tla
+formal/**/*_TTrace_*.bin
+# Simulation 01: only the write-ups (.md) are published; data, slides and build scripts stay local.
+docs/simulations/01-central-vs-local-baseline/*
+!docs/simulations/01-central-vs-local-baseline/*.md
+# Narration scripts for video recordings stay local (after the rule above, so they stay ignored).
+docs/simulations/*/transcript*.md
+docs/simulations/*/video/
+tools/video/node_modules/
+tools/video/package-lock.json
+tools/video/piper/

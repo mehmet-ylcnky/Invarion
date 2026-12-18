@@ -22,14 +22,14 @@ Kept:
 
 - **Input-token bound error.** The ledger must bound input tokens before the call. Spec 01's emulator uses the byte length of the serialized request (R8.13); a tokenizer or a tighter bound may under- or over-shoot.
 - **Price-list mismatch.** The computed cost equals the provider's bill only if the ledger's prices match the provider's (`02-system-model.md` §5). Includes a price change during a run.
-- **Reservation policy.** Worst case vs. a quantile of the output length (for example p95) vs. adaptive. Spec 01 expects about 49% slack (E8); this measures how much utilization a soft bound gains and how much it overshoots.
+- **Reservation policy.** Worst case vs. a quantile of the output length (for example p95) vs. adaptive vs. **none**: admit while the spend of finished calls is below `B` and charge each call when it ends, the rule a deployed harness uses (Agensh, `01-literature-notes.md`). Spec 01 measured 0.49 × the actual spend as slack; this measures how much utilization a soft bound gains and how much it overshoots.
 
 Dropped:
 
 - Missing or delayed usage information: spec 05 (uncertain outcome).
 - Plain underestimation: spec 01's negative control (`estimate.cfg`) already shows it breaks the bound.
 
-Decide after spec 01: if worst-case slack causes few false denials near exhaustion, the reservation-policy part loses most of its value.
+Decide after spec 01: if worst-case slack causes few false denials near exhaustion, the quantile and adaptive policies lose most of their value. Spec 01 found Central's utilization at 0.998, so little is lost to slack. The "none" policy keeps its value either way: it puts a number on the overshoot of a rule that is in use. Outline: `.kiro/specs/08-reservation-estimation-error/README.md`.
 
 ## Simulation 09: budget windows and replenishment
 

@@ -1,11 +1,12 @@
 //! Runner for spec 01 (R6, R11.1): every strategy on the uniform and skewed
 //! scenarios, the skewed root-latency sweep (R6.2) and the sensitivity sweeps
 //! (R6.4), for N seeds each. Writes per-run rows to `results.csv` and
-//! mean ± 95% CI tables to `summary.md`.
+//! mean ± 95% CI tables to `summary.md`, chart data to `viz-data.json` and the
+//! event log of one seed to `trace.json` (both for the presentation).
 //!
 //! Usage: cargo run --release -p budget-sim -- [--seeds N] [--out DIR]
 
-use budget_sim::{RunResult, Scenario, Strategy, mean_ci95, reference, simulate};
+use budget_sim::{Micros, RunResult, Scenario, Strategy, mean_ci95, reference, simulate, simulate_traced};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -16,7 +17,8 @@ use std::time::Instant;
 const LATENCIES_MS: [u64; 4] = [1, 20, 100, 300];
 
 /// Metrics shown in the sensitivity tables; the CSV has all of them.
-const SENSITIVITY_METRICS: [&str; 7] = [
+const SENSITIVITY_METRICS: [&str; 9] = [
+    "budget_max_calls",
     "utilization",
     "early_false_denial_rate_requests",
     "false_starvation_s_max",
@@ -24,6 +26,7 @@ const SENSITIVITY_METRICS: [&str; 7] = [
     "jain_index",
     "fairness_shortfall_share",
     "overshoot_usd",
+    "overshoot_max_calls",
 ];
 
 struct Args {
@@ -105,6 +108,13 @@ fn cases() -> Vec<Case> {
         sc.sync_ms = ms;
         list.push(case("optimistic sync interval", format!("sync = {ms} ms"), sc));
     }
+    // Added after spec 01's protocol: a longer run with the same team and the same D/B gives a
+    // budget of more calls, so results can be read at budgets well above the default (~190 max-cost calls).
+    for (label, factor) in [("0.25", 1), ("1", 4), ("4", 16), ("16", 64)] {
+        let mut sc = skewed();
+        sc.duration_ms *= factor;
+        list.push(case("budget scale", format!("run {label} h"), sc));
+    }
     list
 }
 
@@ -144,13 +154,17 @@ fn main() -> ExitCode {
     }
     let csv_path = args.out.join("results.csv");
     let md_path = args.out.join("summary.md");
+    let viz_path = args.out.join("viz-data.json");
+    let trace_path = args.out.join("trace.json");
     let written = fs::write(&csv_path, csv(&cases, &results))
-        .and_then(|_| fs::write(&md_path, summary(&cases, &results, args.seeds, elapsed)));
+        .and_then(|_| fs::write(&md_path, summary(&cases, &results, args.seeds, elapsed)))
+        .and_then(|_| fs::write(&viz_path, viz(&cases, &results, args.seeds)))
+        .and_then(|_| fs::write(&trace_path, trace_json(&cases)));
     if let Err(e) = written {
         eprintln!("cannot write results: {e}");
         return ExitCode::FAILURE;
     }
-    eprintln!("{} cases, wrote {} and {} in {elapsed:.1} s", cases.len(), csv_path.display(), md_path.display());
+    eprintln!("{} cases, wrote results.csv, summary.md, viz-data.json and trace.json to {} in {elapsed:.1} s", cases.len(), args.out.display());
     ExitCode::SUCCESS
 }
 
@@ -356,4 +370,161 @@ fn memory() -> String {
             Some(format!("{:.1} GiB", kb / (1024.0 * 1024.0)))
         })
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// Protocol cases whose budget timeline and spend per sub-agent go into viz-data.json.
+const DETAILED: [&str; 2] = ["uniform L = 20 ms", "skewed L = 20 ms"];
+
+fn json_num(v: f64) -> String {
+    if v.is_finite() { format!("{v}") } else { "null".into() }
+}
+
+fn json_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn json_array(values: impl IntoIterator<Item = f64>) -> String {
+    format!("[{}]", values.into_iter().map(json_num).collect::<Vec<_>>().join(","))
+}
+
+/// Mean over seeds of `f(run)[i]` for every index i.
+fn mean_series(runs: &[RunResult], f: impl Fn(&RunResult) -> Vec<f64>) -> Vec<f64> {
+    let series: Vec<Vec<f64>> = runs.iter().map(f).collect();
+    let len = series.iter().map(Vec::len).min().unwrap_or(0);
+    (0..len).map(|i| series.iter().map(|s| s[i]).sum::<f64>() / series.len() as f64).collect()
+}
+
+/// Data for the presentation's charts (R10.3, R10.4): every case's scenario parameters and
+/// metric means with 95% half-widths, plus, for the detailed cases, the budget timeline and
+/// spend per sub-agent as shares of B, averaged over seeds.
+fn viz(cases: &[Case], results: &[Vec<Vec<RunResult>>], seeds: u64) -> String {
+    let names = metric_names(results);
+    let strategies: Vec<String> = Strategy::COMPARED.iter().map(|s| format!("{s:?}")).collect();
+    let mut out = format!(
+        "{{\"seeds\":{seeds},\"timeline_step_s\":{},\"strategies\":[{}],\"metrics\":[{}],\"cases\":[",
+        budget_sim::TIMELINE_STEP / 1_000_000,
+        strategies.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(","),
+        names.iter().map(|n| json_str(n)).collect::<Vec<_>>().join(",")
+    );
+    for (ci, (c, per_strategy)) in cases.iter().zip(results).enumerate() {
+        let sc = &c.sc;
+        if ci > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"group\":{},\"label\":{},\"scenario\":{},\"params\":{{\"root_one_way_ms\":{},\"skew\":{},\"sub_agents\":{},\"workers_per_sub\":{},\"d_over_b\":{},\"root_reserve_pct\":{},\"topup_divisor\":{},\"sync_ms\":{},\"duration_s\":{}}},\"results\":{{",
+            json_str(c.group),
+            json_str(&c.label),
+            json_str(sc.name),
+            sc.root_one_way_ms,
+            json_num(sc.skew),
+            sc.sub_agents,
+            sc.workers_per_sub,
+            json_num(sc.budget_fraction.1 as f64 / sc.budget_fraction.0 as f64),
+            sc.root_reserve_pct,
+            sc.topup_divisor,
+            sc.sync_ms,
+            sc.duration_ms / 1_000
+        );
+        for (si, (s, runs)) in strategies.iter().zip(per_strategy).enumerate() {
+            if si > 0 {
+                out.push(',');
+            }
+            let cells: Vec<String> = names
+                .iter()
+                .map(|name| {
+                    let values: Vec<f64> = runs
+                        .iter()
+                        .map(|r| r.metrics().into_iter().find(|(n, _)| n == name).map_or(f64::NAN, |(_, v)| v))
+                        .collect();
+                    let (mean, half) = mean_ci95(&values);
+                    format!("{}:[{},{}]", json_str(name), json_num(mean), json_num(half))
+                })
+                .collect();
+            let _ = write!(out, "{}:{{{}}}", json_str(s), cells.join(","));
+        }
+        out.push_str("}}");
+    }
+    out.push_str("],\"detailed\":{");
+    let mut first = true;
+    for (c, per_strategy) in cases.iter().zip(results).filter(|(c, _)| DETAILED.contains(&c.label.as_str())) {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let share = |m: i64, r: &RunResult| m as f64 / r.budget as f64;
+        let entitlement = mean_series(&per_strategy[0], |r| r.entitlement_per_sub.iter().map(|e| share(*e, r)).collect());
+        let _ = write!(out, "{}:{{\"entitlement_share\":{},\"strategies\":{{", json_str(&c.label), json_array(entitlement));
+        for (si, (s, runs)) in strategies.iter().zip(per_strategy).enumerate() {
+            if si > 0 {
+                out.push(',');
+            }
+            let spent = mean_series(runs, |r| r.timeline.iter().map(|(sp, _)| share(*sp, r)).collect());
+            let committed = mean_series(runs, |r| r.timeline.iter().map(|(_, cm)| share(*cm, r)).collect());
+            let per_sub = mean_series(runs, |r| r.spent_per_sub.iter().map(|x| share(*x, r)).collect());
+            let _ = write!(
+                out,
+                "{}:{{\"spent_share\":{},\"committed_share\":{},\"spent_per_sub_share\":{}}}",
+                json_str(s),
+                json_array(spent),
+                json_array(committed),
+                json_array(per_sub)
+            );
+        }
+        out.push_str("}}");
+    }
+    out.push_str("}}\n");
+    out
+}
+
+/// Seed whose event log goes into trace.json.
+const TRACE_SEED: u64 = 1;
+
+/// Event log of seed `TRACE_SEED` for every strategy of the detailed cases, for the
+/// presentation's run replay. Times in ms (rounded down), money in µ$. Rows:
+/// calls `[worker, admitted, settled, w, a]`, waits `[worker, start, end, denials, false denials]`,
+/// grants `[sub-agent, time, amount]`. Worker `i` belongs to sub-agent `i / workers_per_sub`.
+fn trace_json(cases: &[Case]) -> String {
+    let ms = |t: Micros| t / 1_000;
+    let rows = |v: Vec<String>| v.join(",");
+    let mut out = format!("{{\"seed\":{TRACE_SEED},\"cases\":{{");
+    for (ci, c) in cases.iter().filter(|c| DETAILED.contains(&c.label.as_str())).enumerate() {
+        let sc = &c.sc;
+        let r = reference(sc, TRACE_SEED);
+        if ci > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{}:{{\"duration_ms\":{},\"sub_agents\":{},\"workers_per_sub\":{},\"max_worst_case\":{},\"budget\":{},\"strategies\":{{",
+            json_str(&c.label),
+            sc.duration_ms,
+            sc.sub_agents,
+            sc.workers_per_sub,
+            sc.max_worst_case(),
+            r.budget
+        );
+        for (si, s) in Strategy::COMPARED.iter().enumerate() {
+            let (_, t) = simulate_traced(sc, *s, TRACE_SEED, &r);
+            if si > 0 {
+                out.push(',');
+            }
+            let calls = t.calls.iter().map(|k| format!("[{},{},{},{},{}]", k.worker, ms(k.admitted), ms(k.settled), k.worst_case, k.actual));
+            let waits = t.waits.iter().map(|w| format!("[{},{},{},{},{}]", w.worker, ms(w.start), ms(w.end), w.denials, w.false_denials));
+            let grants = t.grants.iter().map(|(sub, at, amount)| format!("[{sub},{},{amount}]", ms(*at)));
+            let _ = write!(
+                out,
+                "{}:{{\"initial_avail\":[{}],\"calls\":[{}],\"waits\":[{}],\"grants\":[{}]}}",
+                json_str(&format!("{s:?}")),
+                rows(t.initial_avail.iter().map(|a| a.to_string()).collect()),
+                rows(calls.collect()),
+                rows(waits.collect()),
+                rows(grants.collect())
+            );
+        }
+        out.push_str("}}");
+    }
+    out.push_str("}}\n");
+    out
 }

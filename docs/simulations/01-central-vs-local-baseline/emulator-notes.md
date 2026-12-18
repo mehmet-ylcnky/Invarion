@@ -57,3 +57,20 @@ Strands `strands` 0.1.0, all four checks passed:
 | Denied sub-agent (agent as tool) | 0 sub-agent requests; orchestrator gets a tool result with status Error and continues (2 orchestrator requests) |
 
 Consequences for the budget plugin are in design 3.4.1 ("Decisions for D6").
+
+## Ledger and Strands integration (D3–D7)
+
+All checks passed, against a fresh emulator per run.
+
+| Test | Result |
+|---|---|
+| D3 ledger (`tests/ledger.rs`) | 12/12: reserve, denial, settle, release, refusals of invalid input with no write, idempotent top-up replay, SourceShort, missing receiver, conservation |
+| D4 Converse under a reservation (`tests/llm.rs`) | 8/8: input tokens within the UTF-8 byte bound (10 ≤ 124, multibyte 15 ≤ 118), max_tokens 5 gives 5 output tokens and stop `max_tokens`, denial sends nothing, an invalid model settles at w (1,182 µ$), calls sent = reservations (4) |
+| D5 Central, 3 × 3 concurrent workers, B = 30,000 µ$ | 47 calls, spent 29,187 (utilization 0.973), 813 left at the root < w = 1,299; calls sent = reservations = 47 |
+| D5 Hierarchical, same workers, root keeps 50% | 44 calls, spent 27,324 (0.911); 6 top-ups of 2,500, each sent twice with the same token and applied once; root ends at 0, sub-agents hold 685, 701, 1,290, each < w |
+| D6 plugin with MockModel-scripted usage (`tests/plugin.rs`) | 6/6: settles at response usage, at a MaxTokensError's partial usage, at w after a failure or a bound violation; denial and missing max_tokens send no request |
+| D7 orchestrator + 3 sub-agents as tools (`tests/strands.rs`) | 30 rounds until the orchestrator was denied; orchestrator 59 calls (72,300 of 80,000), each sub-agent 14 Bedrock calls (8,610 of 10,000) then 16 denials; calls sent = reservations for every agent; no call after a first denial; each ledger's spend equals its own plugin's total; no violations |
+
+Central spends 6 points more of B than Hierarchical, for the same reason as in the simulation (E5): money left in sub-agent ledgers in pieces smaller than one call.
+
+Model use in D7 (R8.11): sub-agents on the Strands Bedrock provider against the emulator; the orchestrator on strands' MockModel with scripted tool calls and usage, because the emulator's stub text cannot decide to call a tool. Every orchestrator call still went through its own plugin and ledger.

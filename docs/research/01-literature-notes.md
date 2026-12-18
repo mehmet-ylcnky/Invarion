@@ -35,6 +35,30 @@ Per the brief: primal/dual and consensus-based allocation with convergence guara
 
 Dantas et al. 2026 (arXiv:2608.14590), Zwerdling et al. 2025, Catta et al. 2025/26, Walther et al. 2024, Hance et al. 2021. Not needed for the RQ3 starting point; to be read before RQ2/RQ5 work. The 2026 dates are past my training data and have not been fetched.
 
+## Zhan et al. 2026, Agensh (arXiv:2609.26781) and Agensh 1.5 — read
+
+Sources: the paper (`agensh.pdf` in the repo), the 1.5 blog post (agens-harness.github.io/project/v1-5), and the code at github.com/microsoft/Agensh, commit `b1b4a11`, all text files read.
+
+What it is: a harness for teams of coding agents with no central orchestrator. Every worker gets the same prompt and loops: read the shared state, post a `CLAIM` on an append-only board, build, check, merge into a shared Gitea repository, post `FACT` / `FAIL` / `PATCH_SUMMARY`. Mattermost carries messages. 1.5 adds self-retiring agents (a fresh agent takes the slot) and suggestions across claim boundaries. Results: ProgramBench and DeepSWE, 1 to 1,024 agents; at equal agent-hours, 16 agents beat one agent on pass rate per token spent.
+
+The team budget, as implemented:
+
+- **One central counter.** Every model call goes through one proxy, which alone holds the provider credential and counts tokens per agent label (`core/proxy/usage_meter.py`).
+- **Admission on consumed tokens only.** Before forwarding, the proxy refuses with `429 budget_exhausted` when the tokens of finished calls reach `UPSTREAM_MAX_MODEL_TOKENS` (`core/proxy/model_proxy.py:925`). Nothing is reserved; usage is recorded when the response ends. The server is a `ThreadingHTTPServer` with no cap on in-flight calls, so every call admitted before the limit still runs and is charged. Overshoot is bounded only by in-flight calls × per-call size, and not at all with the default output cap (0) or on `/chat/completions`, which has none.
+- **A slower second check.** The optional `token_budget` skill polls the counter every 30 s, warns at 90%, and asks the runner to pause or finalize at 100%. If the poll fails, it skips the check.
+- **Off in the published runs.** The limit defaults to 0 in the ProgramBench and DeepSWE setups; those runs are bounded by wall-clock time and agent-hours, and dollar cost is computed afterwards from logs with a fixed LiteLLM price list (an unpriced call makes the total unknown, not 0).
+- **Unit is tokens, not dollars.** Cached input counts at full weight.
+- **Gaps** that map to our planned specs:
+  - the counter resets on a proxy restart because the usage log is off by default (specs 03, 05);
+  - calls with unreadable usage, failed calls and cut-off streams count 0 (spec 05);
+  - harnesses retry up to 5 times (spec 04);
+  - agent labels are not authenticated, so an agent can charge a peer's label; the team total is unaffected (trust boundary);
+  - helper agents (testers, judge, duplicate checker) spend from the same pool, and workers keep calling the model for up to about 10 minutes after the deadline while the run shuts down (spec 07).
+
+Relevance: Agensh's rule is our Central strategy without the deposit. Spec 01's negative control (reserve less than `w`) shows it can break the bound; simulation 08 measures by how much (`06-candidate-scenarios.md`). The proxy is the gateway that holds credentials, which spec 01 notes it does not build, and it is a natural place for reserve-then-settle: hold `w` at the admission check, using the output cap the proxy already forces, and settle where it records usage. Its team is flat, so it corresponds to our tree with one level.
+
+Not read: DeLM (Mao and Mirhoseini 2026, arXiv:2606.10662), the shared-context design Agensh adapts.
+
 ## Not cited in the brief but relevant (to read)
 
 - O'Neil 1986, *The Escrow Transactional Method* — origin of escrow.
