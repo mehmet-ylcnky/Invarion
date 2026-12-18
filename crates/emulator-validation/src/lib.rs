@@ -6,13 +6,13 @@
 //! which the caller must set before starting a multi-threaded runtime.
 
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 /// An emulator to run against: either a child process this harness started
-/// (killed when dropped) or one already running at `$EMULATOR_ENDPOINT`.
+/// (stopped when dropped) or one already running at `$EMULATOR_ENDPOINT` (left running).
 pub struct Emulator {
     child: Option<Child>,
     pub endpoint: String,
@@ -33,9 +33,11 @@ fn new_run_id() -> String {
 
 impl Emulator {
     /// Uses `$EMULATOR_ENDPOINT` if set, otherwise starts a fresh emulator (R8.1).
+    /// Either way, returns only once the emulator's health route answers `ok`.
     pub fn connect() -> Result<Self, String> {
         match std::env::var("EMULATOR_ENDPOINT") {
             Ok(endpoint) if !endpoint.is_empty() => {
+                wait_healthy(&endpoint, None, Instant::now() + Duration::from_secs(10))?;
                 Ok(Self { child: None, endpoint, ca: None, log: None, run_id: new_run_id() })
             }
             _ => Self::start(),
@@ -43,7 +45,8 @@ impl Emulator {
     }
 
     /// Starts `aws-emulator` (or `$AWS_EMULATOR_BIN`) on a free port and waits
-    /// until it has logged its endpoint and written its CA certificate.
+    /// until it has logged its endpoint, written its CA certificate and answers
+    /// its health route.
     pub fn start() -> Result<Self, String> {
         let bin = std::env::var("AWS_EMULATOR_BIN").unwrap_or_else(|_| "aws-emulator".into());
         let log = std::env::temp_dir().join(format!("emulator-validation-{}.log", std::process::id()));
@@ -80,6 +83,10 @@ impl Emulator {
             }
             sleep(Duration::from_millis(100));
         }
+        if let Err(e) = wait_healthy(&endpoint, Some(&ca), deadline) {
+            let _ = child.kill();
+            return Err(e);
+        }
         Ok(Self { child: Some(child), endpoint, ca: Some(ca), log: Some(log), run_id: new_run_id() })
     }
 
@@ -90,12 +97,43 @@ impl Emulator {
 }
 
 impl Drop for Emulator {
+    /// SIGTERM first, so the emulator stops cleanly and deletes its per-run files
+    /// (`config`, `ca.pem`); SIGKILL only if it is still running after 5 s.
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
+        let Some(child) = &mut self.child else { return };
+        let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            sleep(Duration::from_millis(50));
         }
+        let _ = child.kill();
+        let _ = child.wait();
     }
+}
+
+/// `GET <endpoint>/__admin/health` returns `ok`. Uses `curl` (R11.2 allows no HTTP crate);
+/// `ca` is the per-run certificate of an HTTPS endpoint.
+pub fn is_healthy(endpoint: &str, ca: Option<&Path>) -> bool {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sf", "--max-time", "2"]);
+    if let Some(ca) = ca {
+        cmd.arg("--cacert").arg(ca);
+    }
+    cmd.arg(format!("{}/__admin/health", endpoint.trim_end_matches('/')));
+    cmd.output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "ok")
+}
+
+fn wait_healthy(endpoint: &str, ca: Option<&Path>, deadline: Instant) -> Result<(), String> {
+    while !is_healthy(endpoint, ca) {
+        if Instant::now() > deadline {
+            return Err(format!("{endpoint}/__admin/health did not return ok (is curl installed?)"));
+        }
+        sleep(Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// `(endpoint_url, ca_file)` from the emulator's "server information" JSON
