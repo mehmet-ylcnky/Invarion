@@ -2,6 +2,8 @@
 
 <h3 align="center">Many agents. One budget. It always holds.</h3>
 
+<div align="justify">
+
 A research project on enforcing hard global limits, such as a total budget, across many AI agents that act independently. It starts with one question: can an orchestrator and its sub-agents share an LLM budget in dollars so that it can never be exceeded, without sending every call through one central counter, and is that worth doing?
 
 ## The problem
@@ -108,3 +110,5 @@ See `docs/research/01-literature-notes.md` for what has been read and what has n
 You may use, copy, modify and share this work for any noncommercial purpose, including personal study, research, teaching and use by noncommercial organizations. Commercial use is not permitted. For commercial licensing, contact the author.
 
 This is a source-available license, not an OSI-approved open-source license.
+
+</div>
