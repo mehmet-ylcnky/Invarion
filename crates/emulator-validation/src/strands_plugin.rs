@@ -143,22 +143,29 @@ impl<'a> Hook<AfterModelCallEvent<'a>> for After {
         } else {
             None
         };
-        let (a, kind) = match reported {
+        let (a, how) = match reported {
             Some((u, partial)) if u.input_tokens <= p.input_bound && u.output_tokens <= p.max_tokens => {
-                (cost(u.input_tokens, u.output_tokens), if partial { 1 } else { 0 })
+                (cost(u.input_tokens, u.output_tokens), if partial { Settled::Partial } else { Settled::Usage })
             }
-            Some(_) => (p.w, 3),
-            None => (p.w, 2),
+            Some(_) => (p.w, Settled::Violation),
+            None => (p.w, Settled::WorstCase),
         };
         inner.ledgers.settle(&inner.pk, p.w, a).await?;
         let mut st = inner.stats();
         st.spent += a;
-        match kind {
-            0 => st.settled_usage += 1,
-            1 => st.settled_partial += 1,
-            2 => st.settled_worst_case += 1,
-            _ => st.violations += 1,
+        match how {
+            Settled::Usage => st.settled_usage += 1,
+            Settled::Partial => st.settled_partial += 1,
+            Settled::WorstCase => st.settled_worst_case += 1,
+            Settled::Violation => st.violations += 1,
         }
         Ok(())
     }
+}
+
+enum Settled {
+    Usage,
+    Partial,
+    WorstCase,
+    Violation,
 }
