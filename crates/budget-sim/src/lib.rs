@@ -64,6 +64,9 @@ pub struct Scenario {
     pub timeout_ms: u64,
     /// Spec 02 R3.5: the outbox re-sends unacknowledged settlements and releases this often.
     pub outbox_retry_ms: u64,
+    /// Spec 02 R5: the partition whose interval and cut-off side the window metrics measure. Set
+    /// by `with_partition` and kept by `without_partitions`, so the paired run measures the same.
+    pub window: Option<Partition>,
 }
 
 /// One case of spec 02's protocol (design 3.3). Labels have no commas, for the CSV.
@@ -74,8 +77,8 @@ pub struct PartitionCase {
     pub sc: Scenario,
 }
 
-/// Spec 02's protocol (design 3.3, R6.1, R6.3). Each case's no-partition partner is the same
-/// scenario with `partitions` cleared.
+/// Spec 02's protocol (design 3.3, R6.1, R6.3). Each case's no-partition partner is
+/// `sc.without_partitions()`.
 pub fn partition_protocol() -> Vec<PartitionCase> {
     const S: Micros = 1_000_000;
     let window = |ranks: &[usize], from: u64, to: Option<u64>| Partition::new(ranks.iter().copied(), from * S, to.map(|t| t * S));
@@ -172,6 +175,7 @@ impl Scenario {
             partitions: Vec::new(),
             timeout_ms: 2_000,
             outbox_retry_ms: 1_000,
+            window: None,
         }
     }
 
@@ -201,8 +205,15 @@ impl Scenario {
         // whose reply is delivered never times out (design 3.1).
         let round_trip = self.local_rtt_ms + 2 * self.root_one_way_ms;
         assert!(self.timeout_ms > round_trip, "timeout {} ms must exceed the round trip {round_trip} ms", self.timeout_ms);
+        // shortcut: the window is the first partition; every spec 02 case has one. Upgrade if a case has several.
+        self.window.get_or_insert_with(|| p.clone());
         self.partitions.push(p);
         self
+    }
+
+    /// Spec 02 R6.2: the same scenario with no link cut, measured over the same window.
+    pub fn without_partitions(&self) -> Self {
+        Self { partitions: Vec::new(), ..self.clone() }
     }
 
     /// Whether the link between sub-agent `sub` (index 0 = rank 1) and the root delivers at time `t`.
@@ -437,6 +448,27 @@ pub struct RunResult {
     pub undrained_after_heal: u64,
     /// Spec 02 R4.3: when Σ spent first exceeded B (Optimistic); see `partition_phase`.
     pub overshoot_at: Option<Micros>,
+    /// Spec 02 R5.1–R5.5, over `Scenario::window`; index 0 = cut-off side, 1 = root side (all
+    /// sub-agents when there is no window). Calls admitted inside the window, and Σ a of them.
+    pub window_admitted: [u64; 2],
+    pub window_spent: [Money; 2],
+    /// Money the side's sub-agents could admit from at the window's start (R5.3): own balance
+    /// (Static quota, Hierarchical), B − view − own committed (Optimistic), 0 (Central).
+    pub avail_at_start: [Money; 2],
+    /// Over the whole run: attempts, requests, unavailability denials, and requests with at
+    /// least one unavailability denial (R5.2).
+    pub side_attempts: [u64; 2],
+    pub side_requests: [u64; 2],
+    pub side_unavailable: [u64; 2],
+    pub side_requests_unavailable: [u64; 2],
+    /// R5.4: peak money held by lost messages (Central: lost-reply reservations and settlements
+    /// waiting in an outbox; Hierarchical: lost grants), and the time from heal until it is all
+    /// cleared (0 if none was held; None if some is still held or the window never heals).
+    pub peak_held: Money,
+    pub held_drain: Option<Micros>,
+    /// R5.5: from heal to the cut-off side's first admitted call (Central), first received
+    /// top-up with money (Hierarchical) or first sync reply (Optimistic).
+    pub recovery: Option<Micros>,
     pub end: Micros,
 }
 
@@ -759,6 +791,8 @@ struct Worker {
     /// Spec 02: id of the current admission attempt, and of the reservation of the running call.
     attempt: u64,
     reservation: u64,
+    /// Spec 02: the current request has had an unavailability denial (R5.2).
+    unavailable_seen: bool,
 }
 
 struct Sim<'a> {
@@ -810,6 +844,11 @@ struct Sim<'a> {
     /// until acknowledged, and those of them a sub-agent has applied (each at most once).
     unacked_grants: BTreeMap<u64, (usize, Money)>,
     applied_grants: BTreeSet<u64>,
+    /// Spec 02 R5.4: money held by lost messages now, when it last fell to 0, and whether
+    /// `avail_at_start` has been recorded.
+    held: Money,
+    held_zero_at: Micros,
+    start_recorded: bool,
     out: RunResult,
 }
 
@@ -831,6 +870,7 @@ impl<'a> Sim<'a> {
                     open_wait: None,
                     attempt: 0,
                     reservation: 0,
+                    unavailable_seen: false,
                 });
             }
         }
@@ -864,6 +904,9 @@ impl<'a> Sim<'a> {
             outbox_timer: vec![false; sc.sub_agents],
             unacked_grants: BTreeMap::new(),
             applied_grants: BTreeSet::new(),
+            held: 0,
+            held_zero_at: 0,
+            start_recorded: false,
             out: RunResult {
                 scenario: sc.name,
                 strategy,
@@ -910,6 +953,16 @@ impl<'a> Sim<'a> {
                 in_flight_at_end: 0,
                 undrained_after_heal: 0,
                 overshoot_at: None,
+                window_admitted: [0; 2],
+                window_spent: [0; 2],
+                avail_at_start: [0; 2],
+                side_attempts: [0; 2],
+                side_requests: [0; 2],
+                side_unavailable: [0; 2],
+                side_requests_unavailable: [0; 2],
+                peak_held: 0,
+                held_drain: None,
+                recovery: None,
                 end: 0,
             },
         };
@@ -953,6 +1006,7 @@ impl<'a> Sim<'a> {
         };
         // The state before this event is the state at every sample time up to it.
         self.sample_until(next.at);
+        self.record_avail_at_start(next.at);
         self.now = next.at;
         self.handle(next.event);
         if self.is_hard() {
@@ -1005,6 +1059,12 @@ impl<'a> Sim<'a> {
         self.out.held_at_end = self.ledgers.iter().map(|l| l.reserved).sum();
         self.out.outbox_left = self.outbox.iter().map(|o| o.len() as u64).sum();
         self.out.in_flight_at_end = self.in_flight;
+        let heal = self.sc.window.as_ref().and_then(|w| w.end);
+        self.out.held_drain = match (self.out.peak_held, heal) {
+            (0, _) => Some(0),
+            (_, Some(heal)) if self.held == 0 => Some(self.held_zero_at.saturating_sub(heal)),
+            _ => None,
+        };
         self.out.end = self.now;
     }
 
@@ -1153,6 +1213,67 @@ impl<'a> Sim<'a> {
         self.schedule(l, Event::TopUpAtRoot { sub });
     }
 
+    /// Spec 02 R5: 0 if `sub` is on the window's cut-off side, 1 otherwise.
+    fn side(&self, sub: usize) -> usize {
+        usize::from(!self.sc.window.as_ref().is_some_and(|w| w.ranks.contains(&(sub + 1))))
+    }
+
+    fn in_window(&self, t: Micros) -> bool {
+        self.sc.window.as_ref().is_some_and(|w| t >= w.start && t < w.end.unwrap_or(self.end))
+    }
+
+    /// R5.3: before the first event at or after the window's start, the state is the state at the start.
+    fn record_avail_at_start(&mut self, t: Micros) {
+        let Some(start) = self.sc.window.as_ref().map(|w| w.start) else { return };
+        if self.start_recorded || t < start {
+            return;
+        }
+        self.start_recorded = true;
+        for sub in 0..self.sc.sub_agents {
+            let own = &self.ledgers[sub + 1];
+            let avail = match self.strategy {
+                Strategy::Unconstrained | Strategy::Central => 0,
+                Strategy::StaticQuota | Strategy::Hierarchical => own.avail,
+                Strategy::Optimistic => (self.budget - self.known_others[sub] - own.reserved - own.spent).max(0),
+            };
+            let side = self.side(sub);
+            self.out.avail_at_start[side] += avail;
+        }
+    }
+
+    /// R5.4: money starts or stops being held by a lost message.
+    fn hold(&mut self, amount: Money) {
+        self.held += amount;
+        self.out.peak_held = self.out.peak_held.max(self.held);
+    }
+
+    fn unhold(&mut self, amount: Money) {
+        self.held -= amount;
+        if self.held == 0 {
+            self.held_zero_at = self.now;
+        }
+    }
+
+    /// R5.5: the first sign after heal that the cut-off side `sub` works with the root again.
+    fn note_recovery(&mut self, sub: usize) {
+        let Some(heal) = self.sc.window.as_ref().and_then(|w| w.end) else { return };
+        if self.out.recovery.is_none() && self.side(sub) == 0 && self.now >= heal {
+            self.out.recovery = Some(self.now - heal);
+        }
+    }
+
+    /// Counts an attempt of `worker`, and its request on the first attempt (R5.2, R5.3).
+    fn count_attempt(&mut self, worker: usize) {
+        let side = self.side(self.workers[worker].sub);
+        self.out.attempts += 1;
+        self.out.side_attempts[side] += 1;
+        if !self.workers[worker].attempted {
+            self.workers[worker].attempted = true;
+            self.out.requests += 1;
+            self.out.side_requests[side] += 1;
+        }
+    }
+
     /// Settles a reservation of `w` at actual cost `a` at `ledger` (spec 01 R2.3).
     fn apply_settlement(&mut self, ledger: usize, sub: usize, worst_case: Money, actual: Money) {
         let l = &mut self.ledgers[ledger];
@@ -1203,17 +1324,14 @@ impl<'a> Sim<'a> {
                             l.reserved += req.worst_case;
                             self.orphans.insert(id, req.worst_case);
                             self.out.orphaned_reservations += 1;
+                            self.hold(req.worst_case);
                         }
                         self.schedule_timeout(back, Event::AdmissionTimeout { worker, id });
                         return;
                     }
                     self.out.root_messages += 2; // admission request and reply
                 }
-                self.out.attempts += 1;
-                if !self.workers[worker].attempted {
-                    self.workers[worker].attempted = true;
-                    self.out.requests += 1;
-                }
+                self.count_attempt(worker);
                 // A tombstoned id was released before the root saw its request (design 3.1, A4).
                 let tombstoned = self.strategy == Strategy::Central && self.tombs.contains(&self.workers[worker].attempt);
                 if !tombstoned && self.admits(ledger, sub, req.worst_case) {
@@ -1226,6 +1344,14 @@ impl<'a> Sim<'a> {
                     self.out.actual_admitted += req.actual;
                     self.out.admission_latency += 2 * back;
                     self.out.admitted_duration += req.duration;
+                    if self.in_window(now) {
+                        let side = self.side(sub);
+                        self.out.window_admitted[side] += 1;
+                        self.out.window_spent[side] += req.actual;
+                    }
+                    if self.strategy == Strategy::Central {
+                        self.note_recovery(sub);
+                    }
                     // The simulator knows a at admission; a real ledger does not (R5.9).
                     self.open_slack += req.worst_case - req.actual;
                     self.out.peak_slack = self.out.peak_slack.max(self.open_slack);
@@ -1289,6 +1415,7 @@ impl<'a> Sim<'a> {
                 w.attempted = false;
                 w.false_denied = false;
                 w.early_false_denied = false;
+                w.unavailable_seen = false;
                 let think = w.req.think;
                 let ledger = self.deciding_ledger(sub);
                 let one_way = self.one_way();
@@ -1318,6 +1445,7 @@ impl<'a> Sim<'a> {
                 if ledger == ROOT && self.strategy == Strategy::Central && !self.delivered(sub, MsgKind::Settlement, true) {
                     let queued = self.now;
                     self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Settle { worst_case, actual }, queued });
+                    self.hold(worst_case);
                     return;
                 }
                 self.apply_settlement(ledger, sub, worst_case, actual);
@@ -1347,6 +1475,7 @@ impl<'a> Sim<'a> {
                         self.schedule_timeout(2 * l, Event::TopUpTimeout { sub });
                         if amount > 0 {
                             self.unacked_grants.insert(id, (sub, amount));
+                            self.hold(amount);
                             self.schedule_timeout(l, Event::GrantResend { sub, id });
                         }
                     }
@@ -1357,8 +1486,11 @@ impl<'a> Sim<'a> {
                     self.schedule(l, Event::GrantAck { sub, id });
                 }
                 // Only grants that were re-sent can arrive twice; apply each id once (R3.3).
-                if self.unacked_grants.contains_key(&id) && !self.applied_grants.insert(id) {
-                    return;
+                if self.unacked_grants.contains_key(&id) {
+                    if !self.applied_grants.insert(id) {
+                        return;
+                    }
+                    self.unhold(amount);
                 }
                 self.in_flight -= amount;
                 self.topup_pending[sub] = false;
@@ -1367,6 +1499,7 @@ impl<'a> Sim<'a> {
                     if let Some(t) = &mut self.trace {
                         t.grants.push((sub, self.now, amount));
                     }
+                    self.note_recovery(sub);
                     self.maybe_request_topup(sub);
                 } else if self.now < self.end {
                     self.backing_off[sub] = true;
@@ -1408,17 +1541,20 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 self.known_others[sub] = others;
+                self.note_recovery(sub);
             }
             Event::AdmissionTimeout { worker, id } => {
                 // Spec 02 R3.1: an unavailability denial. The worker never starts this attempt's
                 // call, releases its id in case the root reserved it, and retries after 5 s.
                 self.out.admission_timeouts += 1;
                 self.out.unavailable += 1;
-                self.out.attempts += 1;
+                self.count_attempt(worker);
                 let sub = self.workers[worker].sub;
-                if !self.workers[worker].attempted {
-                    self.workers[worker].attempted = true;
-                    self.out.requests += 1;
+                let side = self.side(sub);
+                self.out.side_unavailable[side] += 1;
+                if !self.workers[worker].unavailable_seen {
+                    self.workers[worker].unavailable_seen = true;
+                    self.out.side_requests_unavailable[side] += 1;
                 }
                 if self.starving_since[sub].is_none() {
                     self.starving_since[sub] = Some(self.now);
@@ -1498,6 +1634,7 @@ impl<'a> Sim<'a> {
             OutboxKind::Settle { worst_case, actual } => {
                 if self.applied_ids.insert(entry.id) {
                     self.apply_settlement(ROOT, sub, worst_case, actual);
+                    self.unhold(worst_case);
                 }
             }
             OutboxKind::Release => {
@@ -1506,6 +1643,7 @@ impl<'a> Sim<'a> {
                     l.reserved -= w;
                     l.avail += w;
                     self.applied_ids.insert(entry.id);
+                    self.unhold(w);
                 } else if !self.applied_ids.contains(&entry.id) {
                     // Never reserved (its request or a denial's reply was lost): remember it.
                     self.tombs.insert(entry.id);
@@ -1955,7 +2093,8 @@ mod tests {
             let sc = Scenario::skewed();
             let r = reference(&sc, seed);
             let cut_sc = sc.clone().with_partition(cut(&[1, 2, 3], 120, 420));
-            assert_eq!(simulate(&cut_sc, Strategy::StaticQuota, seed, &r), simulate(&sc, Strategy::StaticQuota, seed, &r));
+            let plain = simulate(&cut_sc.without_partitions(), Strategy::StaticQuota, seed, &r);
+            assert_eq!(simulate(&cut_sc, Strategy::StaticQuota, seed, &r), plain);
         }
     }
 
@@ -2168,9 +2307,9 @@ mod tests {
         ];
         for base in [Scenario::skewed(), Scenario::uniform()] {
             let r = reference(&base, 2);
-            let plain = simulate(&base, Strategy::StaticQuota, 2, &r);
             for p in &shapes {
                 let sc = base.clone().with_partition(p.clone());
+                let plain = simulate(&sc.without_partitions(), Strategy::StaticQuota, 2, &r);
                 assert_eq!(simulate(&sc, Strategy::StaticQuota, 2, &r), plain, "{p:?}");
             }
         }
@@ -2194,6 +2333,108 @@ mod tests {
                     if case.sc.partitions.iter().all(|p| p.end.is_some()) {
                         assert_eq!((out.held_at_end, out.outbox_left, out.in_flight_at_end), (0, 0, 0), "{what}");
                     }
+                }
+            }
+        }
+    }
+
+    // ---- spec 02, B7 -------------------------------------------------------
+
+    /// R5.2–R5.5 on a hand-built Central trace: sub-agent 0 (rank 1) is cut off from 10 to 20 s.
+    #[test]
+    fn window_metrics_on_a_hand_built_central_trace() {
+        let s = 1_000_000;
+        let sc = two_subs().with_partition(cut(&[1], 10, 20));
+        let mut sim = central_sim(&sc);
+        sim.workers[0].req = req(30_000, 10_000);
+        sim.workers[1].req = req(30_000, 10_000);
+        // 9.99 s: the request arrives before the cut, its reply is lost: the root holds 30,000.
+        sim.now = 9_990_000;
+        sim.workers[0].attempt = 1;
+        sim.handle(Event::Decide { worker: 0 });
+        sim.handle(Event::AdmissionTimeout { worker: 0, id: 1 });
+        // 12 s: the same request's retry is lost; the root side is admitted inside the window.
+        sim.now = 12 * s;
+        sim.workers[0].attempt = 2;
+        sim.handle(Event::Decide { worker: 0 });
+        sim.handle(Event::AdmissionTimeout { worker: 0, id: 2 });
+        sim.handle(Event::Decide { worker: 1 });
+        // 21 s: after heal the cut-off side is admitted again; 25 s: the release frees the orphan.
+        sim.now = 21 * s;
+        sim.workers[0].attempt = 3;
+        sim.handle(Event::Decide { worker: 0 });
+        sim.now = 25 * s;
+        sim.apply_outbox_entry(0, OutboxEntry { id: 1, kind: OutboxKind::Release, queued: 0 });
+        sim.finish();
+        let o = &sim.out;
+        assert_eq!((o.attempts, o.admitted, o.denials, o.unavailable), (4, 2, 0, 2));
+        assert_eq!((o.side_attempts, o.side_requests), ([3, 1], [1, 1]));
+        assert_eq!((o.side_unavailable, o.side_requests_unavailable), ([2, 0], [1, 0]));
+        assert_eq!((o.window_admitted, o.window_spent), ([0, 1], [0, 10_000]));
+        assert_eq!((o.avail_at_start, o.peak_held), ([0, 0], 30_000));
+        assert_eq!((o.held_drain, o.recovery), (Some(5 * s), Some(s)));
+    }
+
+    /// R5.3–R5.5, Hierarchical and Optimistic: balance at the start, a lost grant, recovery.
+    #[test]
+    fn window_metrics_on_hand_built_hierarchical_and_optimistic_traces() {
+        let s = 1_000_000;
+        let sc = two_subs().with_partition(cut(&[1], 10, 20));
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 1_000_000);
+        let own = sim.ledgers[1].avail;
+        sim.record_avail_at_start(9 * s);
+        assert_eq!(sim.out.avail_at_start, [0, 0], "before the start");
+        sim.record_avail_at_start(10 * s);
+        sim.ledgers[1].avail -= 1;
+        sim.record_avail_at_start(11 * s);
+        sim.ledgers[1].avail += 1;
+        assert_eq!(sim.out.avail_at_start, [own, own], "recorded once, at the start");
+        sim.ledgers[ROOT].avail -= 50_000;
+        sim.in_flight += 50_000;
+        sim.topup_pending[0] = true;
+        sim.out.root_messages = 2;
+        sim.now = 15 * s;
+        sim.handle(Event::Grant { sub: 0, amount: 50_000, id: 77, resent: false });
+        assert_eq!((sim.held, sim.out.peak_held), (50_000, 50_000));
+        sim.now = 21 * s;
+        sim.handle(Event::Grant { sub: 0, amount: 50_000, id: 77, resent: true });
+        sim.finish();
+        assert_eq!((sim.out.held_drain, sim.out.recovery), (Some(s), Some(s)));
+
+        let mut sim = Sim::new(&sc, Strategy::Optimistic, 1, 1_000_000);
+        sim.now = 21 * s;
+        sim.handle(Event::SyncReply { sub: 1, others: 0 }); // root side: not a recovery
+        sim.now = 22 * s;
+        sim.handle(Event::SyncReply { sub: 0, others: 0 });
+        assert_eq!(sim.out.recovery, Some(2 * s));
+    }
+
+    /// R5 on real runs of the base case and its paired run without a partition.
+    #[test]
+    fn window_metrics_on_the_base_case() {
+        let case = &partition_protocol()[0];
+        let paired = case.sc.without_partitions();
+        assert!(paired.partitions.is_empty() && paired.window == case.sc.window);
+        for seed in 1..=3 {
+            let r = reference(&case.sc, seed);
+            for st in [Strategy::Central, Strategy::Hierarchical, Strategy::Optimistic] {
+                let (out, base) = (simulate(&case.sc, st, seed, &r), simulate(&paired, st, seed, &r));
+                let what = format!("{st:?}, seed {seed}");
+                for o in [&out, &base] {
+                    assert_eq!(o.attempts, o.admitted + o.denials + o.unavailable, "{what}");
+                    assert_eq!(o.side_attempts.iter().sum::<u64>(), o.attempts, "{what}");
+                    assert_eq!(o.side_requests.iter().sum::<u64>(), o.requests, "{what}");
+                    assert_eq!(o.side_unavailable.iter().sum::<u64>(), o.unavailable, "{what}");
+                }
+                assert!(base.window_admitted[0] > 0 && base.window_spent[0] > 0, "{what}");
+                // The paired run's "recovery" is its baseline: the same event after the same time.
+                assert_eq!((base.unavailable, base.peak_held), (0, 0), "{what}");
+                assert!(out.recovery.is_some(), "{what}");
+                assert!(out.held_drain.is_some_and(|d| d <= DRAIN_CHECK_AFTER), "{what}");
+                if st == Strategy::Central {
+                    assert_eq!(out.window_admitted[0], 0, "{what}");
+                    assert!(out.side_unavailable[0] > 0 && out.side_unavailable[1] == 0, "{what}");
+                    assert!(out.peak_held > 0, "{what}");
                 }
             }
         }
