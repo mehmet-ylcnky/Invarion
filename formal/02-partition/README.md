@@ -7,7 +7,7 @@ Spec 02 asks what happens while some sub-agents are cut off from the root. This 
 | A1 | spec 01's `HierarchicalBudget.tla`, rerun unchanged | Hierarchical (and StaticQuota, its special case without transfers) | **done**: all four configurations give spec 01's results |
 | A2 | `OptimisticBudget.tla`, no cut | Optimistic | **done**: overshoot bound 2 holds; hard bound violated, as expected |
 | A3 | `OptimisticBudget.tla`, cut and bound search | Optimistic | **done**: smallest bound 2 without a cut, 4 with one; corrected bound `CutBound` holds |
-| A4 | `SettlementOutbox.tla` | the settlement path of every strategy that settles at the root (Central) | not started |
+| A4 | `SettlementOutbox.tla` | the settlement path of every strategy that settles at the root (Central) | **done**: safety and liveness hold with tombstones; without them liveness fails, as expected |
 
 ## A1: why spec 01's model already covers partitions (R7.1)
 
@@ -202,3 +202,90 @@ The symmetry reduction removed the timeout: the cut search at k = 4 needed 4 s i
 - **The corrected bound holds:** after a cut, committed total ≤ `B + 2 + max(0, B − k0)`. What limits the extra overshoot is the budget the sides believe is free at the cut, through their views, not the budget that is truly free. Design section 1 and E8 are corrected accordingly (the numbers in E8 do not change).
 
 These are checks on two sub-agents with `B = 4`, not proofs for larger teams or budgets.
+
+## A4: the settlement outbox (R7.4)
+
+`SettlementOutbox.tla` models the path that spec 01's model does not have: a sender that is admitted and settled by a remote root (Central), across a link that goes down once and heals once. It covers spec 02's rules for lost messages (requirements R3.1, R3.5, R3.6), in every order of events:
+
+- The sender requests a reservation for each id with its worst case `w`, and waits for the reply.
+- **Timeout.** On its timeout the sender gives up for good. It never starts the call, ignores a late reply, and queues `release(id)`. The timer may fire while the reply is still on its way.
+- **Settlement.** Otherwise the call runs and the sender queues `settle(id, a)` with `0 ≤ a ≤ w`.
+- **Outbox.** The outbox re-sends each message until it is acknowledged.
+- **Idempotent apply.** The root applies a settle or release only if the id is open, and acknowledges it either way.
+- **Losses and delays.** Messages, replies and acknowledgements are lost only while the link is down. Otherwise they arrive in any order, possibly long after they were sent.
+
+**A gap the model is built to show: the tombstone.** The design says a release for an id the root never reserved "changes nothing". That is not enough when a request can arrive after its own release. If it does, the root reserves `w` for a sender that gave up long ago and will never send a settlement, so `w` is held forever. That is safe, but it is lost budget. The fix is for the root to remember such ids (a tombstone) and deny a request that comes later. The constant `Tombstone` switches it on and off:
+
+| Config | `Tombstone` | Expected |
+|---|---|---|
+| `outbox.cfg` | TRUE | every invariant holds, and `Liveness` holds |
+| `outbox-notomb.cfg` | FALSE | every invariant still holds (held money is safe), but **`Liveness` is violated**: TLC should find a request delivered after its release, with `w` stuck at the root |
+
+The simulator cannot produce this order: its latencies are fixed and below the 2 s timeout, so a request either arrives before the timeout or is lost. A real network can delay a request past the timeout. Requirements R3.1 and the design are updated to include the tombstone.
+
+**Checked properties.**
+
+| Property | Meaning |
+|---|---|
+| `AppliedAtMostOnce` | each id changes the root's state at most once, however often its settle or release is re-sent or duplicated |
+| `CommittedSafety`, `GlobalBudgetSafety` | `spent + reserved ≤ B`, `spent ≤ B` |
+| `Conservation` | `avail + reserved + spent = B`; the outbox holds no money, because the root keeps `w` reserved until a settle or release is applied |
+| `NeverReleaseARunningCall` | a reservation is released only for a call that never started |
+| `ChargedOnlyIfItRan` | only a call that ran is settled |
+| `Liveness` | `<>[]Drained`: eventually no reservation is held, no outbox message is pending and no request is unanswered, for good |
+
+**Fairness** (needed for `Liveness`). The model assumes weak fairness of the heal, of every delivery, of re-sending, of the timeout and of the end of a running call. Requests, the cut and losses are not fair: a behaviour may stop requesting, may never be cut, and need not lose anything. So the liveness result means that once the link has healed and messages are delivered, everything drains. It says nothing about how fast.
+
+**Bounds.**
+
+| Constant | Value | Why this is enough |
+|---|---|---|
+| `Ids` | `{1, 2}` | Two reservations, so one can be settled while the other is released, and their messages can interleave |
+| `B` | 2 | Both can be admitted with `w = 1`, or one with `w = 2` while the other is denied |
+| `MaxW` | 2 | A settle at `a < w` and at `a = w`, and a denial for lack of budget |
+
+The link goes down at most once and heals at most once, at any point. This is a check on one sender with two reservations, not a proof for many senders.
+
+**Run** (liveness checking is slower than safety checking; both should finish within the limit):
+
+```sh
+cd ~/multi-agent-iam/formal/02-partition
+timeout 900 java -Xmx8g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
+  -config outbox.cfg -deadlock -workers auto -cleanup -metadir /tmp/tlc-02-outbox \
+  SettlementOutbox.tla 2>&1 | tee outbox.out
+
+timeout 900 java -Xmx8g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
+  -config outbox-notomb.cfg -deadlock -workers auto -cleanup -metadir /tmp/tlc-02-outbox-notomb \
+  SettlementOutbox.tla 2>&1 | tee outbox-notomb.out
+```
+
+**Results** (TLC2 2026.12.16, 14 workers):
+
+| Config | Distinct states | Depth | Time | Result |
+|---|---|---|---|---|
+| `outbox.cfg` | 50,576 (192,250 generated) | 21 | 2 s | every invariant holds, and `Liveness` holds |
+| `outbox-notomb.cfg` | 51,688 (197,176 generated) | 21 | 2 s | every invariant holds; **`Liveness` violated, as expected**; counterexample of 17 states, then stuttering |
+
+The `outbox-notomb.cfg` counterexample, shortened (B = 2):
+
+| States | What happens |
+|---|---|
+| 2–3 | The sender requests id 2 and id 1, both with `w = 2`. |
+| 4 | The root reserves id 1. Id 2's request is still on its way. |
+| 5 | Id 2's timer fires; the sender gives up on it and queues `release(2)`. |
+| 6 | Id 1's reply arrives; its call runs. |
+| 7–9 | The link goes down, id 1's call ends (`settle(1, 0)` queued), the link heals. |
+| 10–13 | `settle(1)` is delivered, applied and acknowledged. `release(2)` is delivered too, but id 2 is not open at the root, so it changes nothing; its acknowledgement removes it from the outbox. |
+| 15 | Id 2's request finally reaches the root, which reserves `w = 2`: `avail` drops to 0. |
+| 16–17 | The reply is ignored (the sender gave up), and nothing is left to send. |
+| 18 | Stuttering: the reservation is held forever, with no settle or release left to free it. |
+
+Every safety invariant still holds in that trace: the money is held, not lost or overspent. Liveness fails, and in this small model the stuck reservation is the whole budget, so no further call could ever be admitted. With tombstones, step 13 records id 2, and the request in step 15 is denied.
+
+What A4 establishes, within these bounds:
+- **Applied once:** a settlement or release made during a partition is applied exactly once after heal, however often it is re-sent or duplicated.
+- **Budget safety:** the budget is never exceeded, and no money is lost or created.
+- **No wrong release:** a running call's reservation is never released.
+- **Drains, with tombstones:** after heal, everything eventually drains.
+- **Tombstones are required.** Without them, a request delayed past its own timeout holds its worst case at the root forever. The simulator's fixed latencies cannot produce that order; a real network can, so the emulator ledger (task D1) and the simulator (task B4) both include tombstones.
+
