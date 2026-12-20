@@ -8,6 +8,7 @@ Spec 02 asks what happens while some sub-agents are cut off from the root. This 
 | A2 | `OptimisticBudget.tla`, no cut | Optimistic | **done**: overshoot bound 2 holds; hard bound violated, as expected |
 | A3 | `OptimisticBudget.tla`, cut and bound search | Optimistic | **done**: smallest bound 2 without a cut, 4 with one; corrected bound `CutBound` holds |
 | A4 | `SettlementOutbox.tla` | the settlement path of every strategy that settles at the root (Central) | **done**: safety and liveness hold with tombstones; without them liveness fails, as expected |
+| A5 | `export_trace.py formal/02-partition` → `tlc.json` | (all of the above, for the slides) | **done**: 18 runs, 4 counterexamples; spec 01's file unchanged |
 
 ## A1: why spec 01's model already covers partitions (R7.1)
 
@@ -288,4 +289,33 @@ What A4 establishes, within these bounds:
 - **No wrong release:** a running call's reservation is never released.
 - **Drains, with tombstones:** after heal, everything eventually drains.
 - **Tombstones are required.** Without them, a request delayed past its own timeout holds its worst case at the root forever. The simulator's fixed latencies cannot produce that order; a real network can, so the emulator ledger (task D1) and the simulator (task B4) both include tombstones.
+
+## A5: results for the slides (`tlc.json`)
+
+`formal/01-baseline/export_trace.py` now takes the model folder as an argument and writes that study's `tlc.json`:
+
+| Folder | Output | Contents |
+|---|---|---|
+| `formal/01-baseline` (default) | `docs/simulations/01-central-vs-local-baseline/tlc.json` | as before, unchanged: state counts and the `estimate.out` counterexample reduced to the root ledger |
+| `formal/02-partition` | `docs/simulations/02-network-partition/tlc.json` | every log in this folder, `spec01-rerun/` and `bound-search/` (model, states, depth, complete or not, violated properties); the smallest overshoot bound per mode from `bound-search/`; every counterexample in this folder and in `spec01-rerun/`, with each state's variables converted from TLC's notation to JSON |
+
+The converter reads records (`[a |-> 1]`), functions (`(s1 :> 0 @@ s2 :> 0)`), sequences, sets, strings, integers, booleans and model values. It stops on anything it cannot read, rather than writing a partial file. The script checks the bound search the same way `find-bound.sh` does: the smallest `k` must hold, and every smaller `k` must be violated.
+
+Only the Markdown files in `docs/simulations/02-network-partition/` are published (`.gitignore`), like spec 01's, so `tlc.json` stays local.
+
+**Run**, and check that spec 01's file did not change:
+
+```sh
+cd ~/multi-agent-iam
+cp docs/simulations/01-central-vs-local-baseline/tlc.json /tmp/tlc-spec01-before.json
+python3 formal/01-baseline/export_trace.py
+cmp docs/simulations/01-central-vs-local-baseline/tlc.json /tmp/tlc-spec01-before.json && echo "spec 01 tlc.json unchanged"
+python3 formal/01-baseline/export_trace.py formal/02-partition
+```
+
+Expected:
+- `spec 01 tlc.json unchanged`.
+- For spec 02: `18 runs, 4 counterexamples, smallest bounds {'nocut': 2, 'cut': 4}`. The 18 runs are the 6 logs in this folder, the 4 in `spec01-rerun/` and the 8 in `bound-search/` (k = 0–2 without a cut, 0–4 with one). The 4 counterexamples are `nocut-global`, `cut`, `outbox-notomb` and `spec01-rerun/estimate`.
+
+**Result:** spec 01's `tlc.json` is byte-identical to the one written before the change (`cmp`). Spec 02's has 18 runs, 4 counterexamples, and smallest bounds `{'nocut': 2, 'cut': 4}`, as expected.
 
