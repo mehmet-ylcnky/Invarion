@@ -66,6 +66,59 @@ pub struct Scenario {
     pub outbox_retry_ms: u64,
 }
 
+/// One case of spec 02's protocol (design 3.3). Labels have no commas, for the CSV.
+#[derive(Clone, Debug)]
+pub struct PartitionCase {
+    pub group: &'static str,
+    pub label: String,
+    pub sc: Scenario,
+}
+
+/// Spec 02's protocol (design 3.3, R6.1, R6.3). Each case's no-partition partner is the same
+/// scenario with `partitions` cleared.
+pub fn partition_protocol() -> Vec<PartitionCase> {
+    const S: Micros = 1_000_000;
+    let window = |ranks: &[usize], from: u64, to: Option<u64>| Partition::new(ranks.iter().copied(), from * S, to.map(|t| t * S));
+    let (busy, quiet) = (&[1, 2, 3][..], &[8, 9, 10][..]);
+    let base = |sc: Scenario, ranks: &[usize]| sc.with_partition(window(ranks, 120, Some(420)));
+    let mut list = Vec::new();
+    let mut add = |group, label: String, sc| list.push(PartitionCase { group, label, sc });
+    add("base", "busiest cut off".into(), base(Scenario::skewed(), busy));
+    add("base", "quietest cut off".into(), base(Scenario::skewed(), quiet));
+    add("base", "uniform".into(), base(Scenario::uniform(), busy));
+    for d in [30, 120, 300] {
+        add("duration", format!("{d} s"), Scenario::skewed().with_partition(window(busy, 120, Some(120 + d))));
+    }
+    add("duration", "to the end".into(), Scenario::skewed().with_partition(window(busy, 120, None)));
+    for n in [1, 3, 5] {
+        let ranks: Vec<usize> = (1..=n).collect();
+        add("size", format!("{n} cut off"), base(Scenario::skewed(), &ranks));
+    }
+    add("late start", "450-750 s".into(), Scenario::skewed().with_partition(window(busy, 450, Some(750))));
+    add("full outage", "120-240 s".into(), Scenario::skewed().with_partition(Partition::full_outage(10, 120 * S, Some(240 * S))));
+    for (side, ranks) in [("busiest", busy), ("quietest", quiet)] {
+        for pct in [25, 50, 75] {
+            for div in [8, 4, 2] {
+                let mut sc = Scenario::skewed();
+                sc.root_reserve_pct = pct;
+                sc.topup_divisor = div;
+                add("reserve and top-up", format!("{side} cut off / reserve {pct}% / top-up B/({div}K)"), base(sc, ranks));
+            }
+        }
+    }
+    for ms in [250, 1_000, 4_000] {
+        let mut sc = Scenario::skewed();
+        sc.sync_ms = ms;
+        add("sync interval", format!("sync = {ms} ms"), base(sc, busy));
+    }
+    for ms in [500, 2_000, 10_000] {
+        let mut sc = Scenario::skewed();
+        sc.timeout_ms = ms;
+        add("timeout", format!("timeout = {ms} ms"), base(sc, busy));
+    }
+    list
+}
+
 /// Spec 02 R2.1: the links between the sub-agents of the given demand ranks and the root are cut
 /// from `start` (inclusive) to `end` (exclusive); `end = None` means until the end of the run.
 /// Links between a worker and its own sub-agent's ledger are never cut (R2.2).
@@ -155,6 +208,20 @@ impl Scenario {
     /// Whether the link between sub-agent `sub` (index 0 = rank 1) and the root delivers at time `t`.
     pub fn link_up(&self, sub: usize, t: Micros) -> bool {
         !self.partitions.iter().any(|p| p.cuts(sub, t))
+    }
+
+    /// Spec 02 R4.3: when `t` lies relative to the partitions: "none" (no partition), "before"
+    /// the first start, "during" one, or "after" (between or after them).
+    pub fn partition_phase(&self, t: Micros) -> &'static str {
+        if self.partitions.is_empty() {
+            "none"
+        } else if self.partitions.iter().any(|p| t >= p.start && p.end.is_none_or(|e| t < e)) {
+            "during"
+        } else if self.partitions.iter().all(|p| t < p.start) {
+            "before"
+        } else {
+            "after"
+        }
     }
 
     /// Largest possible worst case of one call.
@@ -365,6 +432,11 @@ pub struct RunResult {
     pub outbox_left: u64,
     /// Spec 02, Hierarchical: grants sent but never received, at the end of the run.
     pub in_flight_at_end: Money,
+    /// Spec 02 R4.2: outbox entries, un-acknowledged grants and lost-reply reservations still
+    /// open 60 s after a heal, summed over the partitions that heal. Expected 0.
+    pub undrained_after_heal: u64,
+    /// Spec 02 R4.3: when Σ spent first exceeded B (Optimistic); see `partition_phase`.
+    pub overshoot_at: Option<Micros>,
     pub end: Micros,
 }
 
@@ -378,8 +450,9 @@ pub enum MsgKind {
     Grant,
     SyncReport,
     SyncReply,
-    /// Central: a release for a reservation whose call never ran (sent from the outbox).
-    Release,
+    /// Central: one outbox message, carrying every entry queued when it was sent (settlements
+    /// and releases). Lost first sends of a settlement are counted under `Settlement`.
+    OutboxBatch,
     /// Central: the root's acknowledgement of a settlement or release from the outbox.
     OutboxAck,
     /// Hierarchical: a sub-agent's acknowledgement of a re-sent grant.
@@ -395,6 +468,8 @@ impl MsgKind {
 struct OutboxEntry {
     id: u64,
     kind: OutboxKind,
+    /// When the entry was queued: a batch sent at `t` carries the entries queued at or before `t`.
+    queued: Micros,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +481,9 @@ enum OutboxKind {
 /// How long after the end of the run an outbox keeps re-sending (calls end at most ~31 s after
 /// the run, so anything not acknowledged by then is reported as left over, R4.2).
 const OUTBOX_GRACE: Micros = 60_000 * MS;
+
+/// Spec 02 R4.2: how long after a heal everything held because of the partition must be cleared.
+pub const DRAIN_CHECK_AFTER: Micros = 60_000 * MS;
 
 impl RunResult {
     /// All messages lost on cut links.
@@ -629,10 +707,14 @@ enum Event {
     AdmissionTimeout { worker: usize, id: u64 },
     /// Spec 02, Central: a sub-agent's outbox sends every unacknowledged entry.
     OutboxRetry { sub: usize },
-    /// Spec 02, Central: an outbox entry reaches the root.
-    OutboxAtRoot { sub: usize, entry: OutboxEntry },
-    /// Spec 02, Central: the root's acknowledgement of entry `id` reaches the sub-agent.
-    OutboxAck { sub: usize, id: u64 },
+    /// Spec 02, Central: an outbox message sent at `sent` reaches the root. It carries the
+    /// entries queued at or before `sent` (the simulator reads them from the outbox: an entry
+    /// leaves the outbox only after the root has acknowledged it, so none is missed).
+    OutboxAtRoot { sub: usize, sent: Micros },
+    /// Spec 02, Central: the root's acknowledgement of the message sent at `sent`.
+    OutboxAck { sub: usize, sent: Micros },
+    /// Spec 02 R4.2: 60 s after a partition heals, count what is still not settled or delivered.
+    DrainCheck,
     /// Spec 02, Hierarchical: a top-up request or its grant was lost; the sub-agent's timer fires.
     TopUpTimeout { sub: usize },
 }
@@ -826,6 +908,8 @@ impl<'a> Sim<'a> {
                 held_at_end: 0,
                 outbox_left: 0,
                 in_flight_at_end: 0,
+                undrained_after_heal: 0,
+                overshoot_at: None,
                 end: 0,
             },
         };
@@ -835,6 +919,11 @@ impl<'a> Sim<'a> {
         }
         if strategy == Strategy::Optimistic {
             sim.schedule(sc.sync_ms * MS, Event::SyncTick);
+        }
+        if strategy != Strategy::Unconstrained {
+            for end in sc.partitions.iter().filter_map(|p| p.end) {
+                sim.schedule(end + DRAIN_CHECK_AFTER, Event::DrainCheck);
+            }
         }
         sim
     }
@@ -868,6 +957,11 @@ impl<'a> Sim<'a> {
         self.handle(next.event);
         if self.is_hard() {
             self.check_safety();
+            // Spec 02 R4.1: with partitions, money moves through outboxes, orphaned reservations
+            // and un-acknowledged grants; check that none is lost or created at every step.
+            if !self.sc.partitions.is_empty() {
+                self.check_conservation();
+            }
         }
         true
     }
@@ -1068,6 +1162,9 @@ impl<'a> Sim<'a> {
         self.open_slack -= worst_case - actual;
         self.out.spent += actual;
         self.out.spent_per_sub[sub] += actual;
+        if self.strategy != Strategy::Unconstrained && self.out.spent > self.budget && self.out.overshoot_at.is_none() {
+            self.out.overshoot_at = Some(self.now);
+        }
     }
 
     fn handle(&mut self, event: Event) {
@@ -1219,7 +1316,8 @@ impl<'a> Sim<'a> {
                 // Only Central settles across the link; the others settle at their own ledger.
                 // A lost settlement keeps w reserved at the root and waits in the outbox (R3.5).
                 if ledger == ROOT && self.strategy == Strategy::Central && !self.delivered(sub, MsgKind::Settlement, true) {
-                    self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Settle { worst_case, actual } });
+                    let queued = self.now;
+                    self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Settle { worst_case, actual }, queued });
                     return;
                 }
                 self.apply_settlement(ledger, sub, worst_case, actual);
@@ -1325,7 +1423,8 @@ impl<'a> Sim<'a> {
                 if self.starving_since[sub].is_none() {
                     self.starving_since[sub] = Some(self.now);
                 }
-                self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Release });
+                let queued = self.now;
+                self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Release, queued });
                 self.schedule(self.sc.retry_ms * MS, Event::Issue { worker });
             }
             Event::TopUpTimeout { sub } => {
@@ -1365,48 +1464,52 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 let l = self.root_one_way();
-                for entry in self.outbox[sub].clone() {
-                    self.out.outbox_sent += 1;
-                    self.schedule(l, Event::OutboxAtRoot { sub, entry });
-                }
+                self.out.outbox_sent += 1;
+                self.schedule(l, Event::OutboxAtRoot { sub, sent: self.now });
                 self.schedule(self.sc.outbox_retry_ms * MS, Event::OutboxRetry { sub });
             }
-            Event::OutboxAtRoot { sub, entry } => {
-                let kind = match entry.kind {
-                    OutboxKind::Settle { .. } => MsgKind::Settlement,
-                    OutboxKind::Release => MsgKind::Release,
-                };
-                if !self.delivered(sub, kind, false) {
+            Event::OutboxAtRoot { sub, sent } => {
+                if !self.delivered(sub, MsgKind::OutboxBatch, false) {
                     return;
                 }
-                // R3.6: applied at most once per id; acknowledged either way.
-                match entry.kind {
-                    OutboxKind::Settle { worst_case, actual } => {
-                        if self.applied_ids.insert(entry.id) {
-                            self.apply_settlement(ROOT, sub, worst_case, actual);
-                        }
-                    }
-                    OutboxKind::Release => {
-                        if let Some(w) = self.orphans.remove(&entry.id) {
-                            let l = &mut self.ledgers[ROOT];
-                            l.reserved -= w;
-                            l.avail += w;
-                            self.applied_ids.insert(entry.id);
-                        } else if !self.applied_ids.contains(&entry.id) {
-                            // Never reserved (its request or a denial's reply was lost): remember it.
-                            self.tombs.insert(entry.id);
-                        }
-                    }
+                let batch: Vec<OutboxEntry> = self.outbox[sub].iter().filter(|e| e.queued <= sent).copied().collect();
+                for entry in batch {
+                    self.apply_outbox_entry(sub, entry);
                 }
                 self.out.acks_sent += 1;
                 let l = self.root_one_way();
-                self.schedule(l, Event::OutboxAck { sub, id: entry.id });
+                self.schedule(l, Event::OutboxAck { sub, sent });
             }
-            Event::OutboxAck { sub, id } => {
-                if !self.delivered(sub, MsgKind::OutboxAck, false) {
-                    return;
+            Event::OutboxAck { sub, sent } => {
+                if self.delivered(sub, MsgKind::OutboxAck, false) {
+                    self.outbox[sub].retain(|e| e.queued > sent);
                 }
-                self.outbox[sub].retain(|e| e.id != id);
+            }
+            Event::DrainCheck => {
+                let open = self.outbox.iter().map(Vec::len).sum::<usize>() + self.unacked_grants.len() + self.orphans.len();
+                self.out.undrained_after_heal += open as u64;
+            }
+        }
+    }
+
+    /// R3.6: applies an outbox entry at the root at most once per id (acknowledged either way).
+    fn apply_outbox_entry(&mut self, sub: usize, entry: OutboxEntry) {
+        match entry.kind {
+            OutboxKind::Settle { worst_case, actual } => {
+                if self.applied_ids.insert(entry.id) {
+                    self.apply_settlement(ROOT, sub, worst_case, actual);
+                }
+            }
+            OutboxKind::Release => {
+                if let Some(w) = self.orphans.remove(&entry.id) {
+                    let l = &mut self.ledgers[ROOT];
+                    l.reserved -= w;
+                    l.avail += w;
+                    self.applied_ids.insert(entry.id);
+                } else if !self.applied_ids.contains(&entry.id) {
+                    // Never reserved (its request or a denial's reply was lost): remember it.
+                    self.tombs.insert(entry.id);
+                }
             }
         }
     }
@@ -1883,9 +1986,9 @@ mod tests {
         let sub0 = |w: usize| w < sc.workers_per_sub;
         assert!(!t.calls.iter().any(|c| sub0(c.worker) && (from..to).contains(&c.admitted)), "admitted while cut off");
         // A settlement is lost if it arrives at the root inside the window (trace: arrival time).
-        // Each of those first sends is lost; re-sends from the outbox inside the window are lost too.
+        // Re-sends from the outbox are counted under OutboxBatch, so this counts first sends only.
         let in_window = t.calls.iter().filter(|c| sub0(c.worker) && (from..to).contains(&c.settled)).count() as u64;
-        assert!(lost(MsgKind::Settlement) >= in_window);
+        assert_eq!(lost(MsgKind::Settlement), in_window);
         assert_eq!(lost(MsgKind::TopUpRequest) + lost(MsgKind::Grant) + lost(MsgKind::SyncReport), 0);
     }
 
@@ -1939,14 +2042,17 @@ mod tests {
         let mut sim = central_sim(&sc);
         sim.ledgers[ROOT].avail -= 40_000;
         sim.ledgers[ROOT].reserved += 40_000;
-        let entry = OutboxEntry { id: 7, kind: OutboxKind::Settle { worst_case: 40_000, actual: 25_000 } };
+        let entry = OutboxEntry { id: 7, kind: OutboxKind::Settle { worst_case: 40_000, actual: 25_000 }, queued: 0 };
         sim.outbox[0].push(entry);
-        sim.handle(Event::OutboxAtRoot { sub: 0, entry });
-        sim.handle(Event::OutboxAtRoot { sub: 0, entry }); // the re-send after a lost ack
+        sim.handle(Event::OutboxAtRoot { sub: 0, sent: 0 });
+        sim.handle(Event::OutboxAtRoot { sub: 0, sent: 1_000 }); // the re-send after a lost ack
         assert_eq!(sim.ledgers[ROOT], Ledger { avail: 1_000_000 - 25_000, reserved: 0, spent: 25_000 });
         assert_eq!((sim.out.spent, sim.out.acks_sent), (25_000, 2));
-        sim.handle(Event::OutboxAck { sub: 0, id: 7 });
-        assert!(sim.outbox[0].is_empty());
+        // An entry queued after a message was sent is not removed by that message's ack.
+        let later = OutboxEntry { id: 8, kind: OutboxKind::Release, queued: 2_000 };
+        sim.outbox[0].push(later);
+        sim.handle(Event::OutboxAck { sub: 0, sent: 1_000 });
+        assert_eq!(sim.outbox[0], vec![later]);
         sim.check_conservation();
     }
 
@@ -1959,12 +2065,12 @@ mod tests {
         sim.ledgers[ROOT].avail -= 30_000;
         sim.ledgers[ROOT].reserved += 30_000;
         sim.orphans.insert(3, 30_000);
-        let release = |id| OutboxEntry { id, kind: OutboxKind::Release };
-        sim.handle(Event::OutboxAtRoot { sub: 0, entry: release(3) });
-        sim.handle(Event::OutboxAtRoot { sub: 0, entry: release(3) });
+        let release = |id| OutboxEntry { id, kind: OutboxKind::Release, queued: 0 };
+        sim.apply_outbox_entry(0, release(3));
+        sim.apply_outbox_entry(0, release(3));
         assert_eq!(sim.ledgers[ROOT], Ledger { avail: 1_000_000, reserved: 0, spent: 0 });
         assert!(!sim.tombs.contains(&3), "an applied release is not a tombstone");
-        sim.handle(Event::OutboxAtRoot { sub: 0, entry: release(9) });
+        sim.apply_outbox_entry(0, release(9));
         assert!(sim.tombs.contains(&9));
         sim.workers[0].attempt = 9;
         sim.handle(Event::Decide { worker: 0 });
@@ -2070,6 +2176,69 @@ mod tests {
         }
     }
 
+    // ---- spec 02, B6 -------------------------------------------------------
+
+    /// R4: over every case of spec 02's protocol, 10 seeds, the hard strategies keep
+    /// committed ≤ B and avail ≥ 0, and conserve money, after every event (asserted inside the
+    /// run); never overshoot; and clear everything the partition held within 60 s of a heal.
+    #[test]
+    fn hard_strategies_stay_safe_and_drain_in_every_partition_case() {
+        for case in partition_protocol() {
+            for seed in 1..=10 {
+                let r = reference(&case.sc, seed);
+                for s in [Strategy::Central, Strategy::StaticQuota, Strategy::Hierarchical] {
+                    let out = simulate(&case.sc, s, seed, &r);
+                    let what = format!("{} / {}, {s:?}, seed {seed}", case.group, case.label);
+                    assert_eq!((out.overshoot, out.overshoot_at), (0, None), "{what}");
+                    assert_eq!(out.undrained_after_heal, 0, "{what}");
+                    if case.sc.partitions.iter().all(|p| p.end.is_some()) {
+                        assert_eq!((out.held_at_end, out.outbox_left, out.in_flight_at_end), (0, 0, 0), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_protocol_matches_the_design() {
+        let cases = partition_protocol();
+        assert_eq!(cases.len(), 36);
+        assert!(cases.iter().all(|c| !c.label.contains(',') && c.sc.partitions.len() == 1));
+        let busy = cases.iter().find(|c| c.label == "busiest cut off").unwrap();
+        assert_eq!(busy.sc.partitions[0], Partition::new([1, 2, 3], 120_000_000, Some(420_000_000)));
+    }
+
+    #[test]
+    fn partition_phase_of_a_time() {
+        let s = 1_000_000;
+        let sc = Scenario::skewed().with_partition(cut(&[1], 100, 200));
+        assert_eq!([sc.partition_phase(50 * s), sc.partition_phase(100 * s), sc.partition_phase(200 * s)], ["before", "during", "after"]);
+        assert_eq!(Scenario::skewed().partition_phase(0), "none");
+    }
+
+    /// R4.3: Optimistic's overshoot gets a time; a run without overshoot has none.
+    #[test]
+    fn optimistic_overshoot_is_timed() {
+        let sc = Scenario::skewed().with_partition(Partition::new([1, 2, 3], 120 * 1_000_000, None));
+        let out = simulate(&sc, Strategy::Optimistic, 1, &reference(&sc, 1));
+        assert!(out.overshoot > 0, "cut from 120 s to the end: expected an overshoot (design E8)");
+        let at = out.overshoot_at.expect("an overshoot has a time");
+        assert_eq!(sc.partition_phase(at), "during");
+        let hard = simulate(&sc, Strategy::Central, 1, &reference(&sc, 1));
+        assert_eq!(hard.overshoot_at, None);
+    }
+
+    /// The drain check counts what is still open 60 s after a heal.
+    #[test]
+    fn drain_check_counts_open_items() {
+        let sc = Scenario::uniform();
+        let mut sim = central_sim(&sc);
+        sim.orphans.insert(1, 10);
+        sim.outbox[2].push(OutboxEntry { id: 2, kind: OutboxKind::Release, queued: 0 });
+        sim.handle(Event::DrainCheck);
+        assert_eq!(sim.out.undrained_after_heal, 2);
+    }
+
     #[test]
     fn no_partition_loses_nothing() {
         let sc = Scenario::skewed();
@@ -2077,7 +2246,7 @@ mod tests {
             let out = simulate(&sc, s, 1, &reference(&sc, 1));
             assert_eq!((out.lost_messages(), out.admission_timeouts, out.topup_timeouts, out.orphaned_reservations), (0, 0, 0, 0));
             assert_eq!((out.unavailable, out.outbox_sent, out.acks_sent, out.held_at_end, out.outbox_left), (0, 0, 0, 0, 0));
-            assert_eq!((out.grants_resent, out.in_flight_at_end), (0, 0));
+            assert_eq!((out.grants_resent, out.in_flight_at_end, out.undrained_after_heal), (0, 0, 0));
         }
     }
 
