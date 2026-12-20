@@ -7,7 +7,7 @@
 //! the 1 ms local round trip split into two 0.5 ms hops.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// Simulated time in microseconds.
 pub type Micros = u64;
@@ -62,6 +62,8 @@ pub struct Scenario {
     /// Spec 02 R3: how long a sender waits for a reply from across the cut before it gives up.
     /// Used only when a message is lost; must exceed every round trip (checked in `with_partition`).
     pub timeout_ms: u64,
+    /// Spec 02 R3.5: the outbox re-sends unacknowledged settlements and releases this often.
+    pub outbox_retry_ms: u64,
 }
 
 /// Spec 02 R2.1: the links between the sub-agents of the given demand ranks and the root are cut
@@ -116,6 +118,7 @@ impl Scenario {
             sync_ms: 1_000,
             partitions: Vec::new(),
             timeout_ms: 2_000,
+            outbox_retry_ms: 1_000,
         }
     }
 
@@ -347,6 +350,17 @@ pub struct RunResult {
     /// Spec 02: admission requests (Central) and top-ups (Hierarchical) that timed out.
     pub admission_timeouts: u64,
     pub topup_timeouts: u64,
+    /// Spec 02, Central: attempts that timed out (unavailability denials). They are attempts,
+    /// but neither denials nor false denials: attempts = admitted + denials + unavailable.
+    pub unavailable: u64,
+    /// Spec 02, Central: settlements and releases sent from the outbox (first sends and
+    /// re-sends), and acknowledgements sent by the root. Not in `root_messages`.
+    pub outbox_sent: u64,
+    pub acks_sent: u64,
+    /// Spec 02: money still reserved at the end of the run, and outbox entries never acknowledged
+    /// (both 0 unless a partition lasts to the end of the run).
+    pub held_at_end: Money,
+    pub outbox_left: u64,
     pub end: Micros,
 }
 
@@ -360,11 +374,32 @@ pub enum MsgKind {
     Grant,
     SyncReport,
     SyncReply,
+    /// Central: a release for a reservation whose call never ran (sent from the outbox).
+    Release,
+    /// Central: the root's acknowledgement of a settlement or release from the outbox.
+    OutboxAck,
 }
 
 impl MsgKind {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 9;
 }
+
+/// Spec 02 R3.5, R3.6: a Central settlement or release waiting for the root's acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutboxEntry {
+    id: u64,
+    kind: OutboxKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutboxKind {
+    Settle { worst_case: Money, actual: Money },
+    Release,
+}
+
+/// How long after the end of the run an outbox keeps re-sending (calls end at most ~31 s after
+/// the run, so anything not acknowledged by then is reported as left over, R4.2).
+const OUTBOX_GRACE: Micros = 60_000 * MS;
 
 impl RunResult {
     /// All messages lost on cut links.
@@ -564,8 +599,8 @@ enum Event {
     Decide { worker: usize },
     /// The admitted call returns at the worker.
     CallEnd { worker: usize },
-    /// The settlement reaches the ledger that holds the reservation.
-    Settle { ledger: usize, sub: usize, worst_case: Money, actual: Money },
+    /// The settlement reaches the ledger that holds the reservation. `id` is the reservation's.
+    Settle { ledger: usize, sub: usize, id: u64, worst_case: Money, actual: Money },
     /// Hierarchical: a sub-agent's top-up request reaches the root.
     TopUpAtRoot { sub: usize },
     /// Hierarchical: the root's grant (possibly 0) reaches the sub-agent.
@@ -579,7 +614,14 @@ enum Event {
     /// Optimistic: the root's sum of the other sub-agents' reports reaches the sub-agent.
     SyncReply { sub: usize, others: Money },
     /// Spec 02, Central: a worker's admission request or its reply was lost; its timer fires.
-    AdmissionTimeout { worker: usize },
+    /// `id` is the attempt the timer belongs to.
+    AdmissionTimeout { worker: usize, id: u64 },
+    /// Spec 02, Central: a sub-agent's outbox sends every unacknowledged entry.
+    OutboxRetry { sub: usize },
+    /// Spec 02, Central: an outbox entry reaches the root.
+    OutboxAtRoot { sub: usize, entry: OutboxEntry },
+    /// Spec 02, Central: the root's acknowledgement of entry `id` reaches the sub-agent.
+    OutboxAck { sub: usize, id: u64 },
     /// Spec 02, Hierarchical: a top-up request or its grant was lost; the sub-agent's timer fires.
     TopUpTimeout { sub: usize },
 }
@@ -621,6 +663,9 @@ struct Worker {
     open_call: Option<usize>,
     /// Tracing: index of this worker's open wait in `Trace::waits`.
     open_wait: Option<usize>,
+    /// Spec 02: id of the current admission attempt, and of the reservation of the running call.
+    attempt: u64,
+    reservation: u64,
 }
 
 struct Sim<'a> {
@@ -657,6 +702,17 @@ struct Sim<'a> {
     admitted_log: Vec<Vec<Request>>,
     /// Event log, recorded only by `simulate_traced`.
     trace: Option<Trace>,
+    /// Spec 02, Central: ids for admission attempts and their reservations.
+    next_id: u64,
+    /// Spec 02, Central, at the root: reservations whose reply was lost (id → w), ids whose
+    /// settlement or release came through the outbox and was applied, and tombstones (ids
+    /// released before the root reserved them; a later request with such an id is denied).
+    orphans: BTreeMap<u64, Money>,
+    applied_ids: BTreeSet<u64>,
+    tombs: BTreeSet<u64>,
+    /// Spec 02, Central, per sub-agent: its outbox, and whether its retry timer is running.
+    outbox: Vec<Vec<OutboxEntry>>,
+    outbox_timer: Vec<bool>,
     out: RunResult,
 }
 
@@ -676,6 +732,8 @@ impl<'a> Sim<'a> {
                     early_false_denied: false,
                     open_call: None,
                     open_wait: None,
+                    attempt: 0,
+                    reservation: 0,
                 });
             }
         }
@@ -701,6 +759,12 @@ impl<'a> Sim<'a> {
             #[cfg(test)]
             admitted_log: vec![Vec::new(); sc.workers()],
             trace: None,
+            next_id: 1,
+            orphans: BTreeMap::new(),
+            applied_ids: BTreeSet::new(),
+            tombs: BTreeSet::new(),
+            outbox: vec![Vec::new(); sc.sub_agents],
+            outbox_timer: vec![false; sc.sub_agents],
             out: RunResult {
                 scenario: sc.name,
                 strategy,
@@ -738,6 +802,11 @@ impl<'a> Sim<'a> {
                 orphaned_reservations: 0,
                 admission_timeouts: 0,
                 topup_timeouts: 0,
+                unavailable: 0,
+                outbox_sent: 0,
+                acks_sent: 0,
+                held_at_end: 0,
+                outbox_left: 0,
                 end: 0,
             },
         };
@@ -820,6 +889,8 @@ impl<'a> Sim<'a> {
             }
         }
         self.out.exhaustion = self.out.exhaustion.min(self.end);
+        self.out.held_at_end = self.ledgers.iter().map(|l| l.reserved).sum();
+        self.out.outbox_left = self.outbox.iter().map(|o| o.len() as u64).sum();
         self.out.end = self.now;
     }
 
@@ -934,6 +1005,17 @@ impl<'a> Sim<'a> {
         false
     }
 
+    /// Spec 02 R3.5: puts an entry in a sub-agent's outbox and starts its retry timer. The first
+    /// send happens on the next tick: the simulator queues an entry only after a loss, so the
+    /// sender has already waited for an acknowledgement that did not come.
+    fn queue_outbox(&mut self, sub: usize, entry: OutboxEntry) {
+        self.outbox[sub].push(entry);
+        if !self.outbox_timer[sub] {
+            self.outbox_timer[sub] = true;
+            self.schedule(self.sc.outbox_retry_ms * MS, Event::OutboxRetry { sub });
+        }
+    }
+
     /// Schedules the timer of a message sent `ago` µs before now, set to fire `timeout_ms` after sending.
     fn schedule_timeout(&mut self, ago: Micros, event: Event) {
         let after = (self.sc.timeout_ms * MS).saturating_sub(ago);
@@ -957,6 +1039,17 @@ impl<'a> Sim<'a> {
         self.schedule(l, Event::TopUpAtRoot { sub });
     }
 
+    /// Settles a reservation of `w` at actual cost `a` at `ledger` (spec 01 R2.3).
+    fn apply_settlement(&mut self, ledger: usize, sub: usize, worst_case: Money, actual: Money) {
+        let l = &mut self.ledgers[ledger];
+        l.reserved -= worst_case;
+        l.spent += actual;
+        l.avail += worst_case - actual;
+        self.open_slack -= worst_case - actual;
+        self.out.spent += actual;
+        self.out.spent_per_sub[sub] += actual;
+    }
+
     fn handle(&mut self, event: Event) {
         match event {
             Event::Issue { worker } => {
@@ -965,6 +1058,8 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 let one_way = self.one_way();
+                self.workers[worker].attempt = self.next_id;
+                self.next_id += 1;
                 self.schedule(one_way, Event::Decide { worker });
             }
             Event::Decide { worker } => {
@@ -975,21 +1070,24 @@ impl<'a> Sim<'a> {
                 if self.strategy == Strategy::Central {
                     // Spec 02: the request may be lost, or the root decides and its reply is lost.
                     // Either way the worker learns nothing and its timer fires (B4 reacts to it).
+                    let id = self.workers[worker].attempt;
                     if !self.delivered(sub, MsgKind::AdmissionRequest, false) {
-                        self.schedule_timeout(back, Event::AdmissionTimeout { worker });
+                        self.schedule_timeout(back, Event::AdmissionTimeout { worker, id });
                         return;
                     }
                     if !self.sc.link_up(sub, now + back) {
                         self.out.root_messages += 1; // the request
                         self.out.lost[MsgKind::AdmissionReply as usize] += 1;
-                        if self.admits(ledger, sub, req.worst_case) {
-                            // Reserved at the root, but the call never runs; B4 releases it.
+                        if !self.tombs.contains(&id) && self.admits(ledger, sub, req.worst_case) {
+                            // Reserved at the root, but the call never runs: the worker's release
+                            // (sent when its timer fires) frees it.
                             let l = &mut self.ledgers[ledger];
                             l.avail -= req.worst_case;
                             l.reserved += req.worst_case;
+                            self.orphans.insert(id, req.worst_case);
                             self.out.orphaned_reservations += 1;
                         }
-                        self.schedule_timeout(back, Event::AdmissionTimeout { worker });
+                        self.schedule_timeout(back, Event::AdmissionTimeout { worker, id });
                         return;
                     }
                     self.out.root_messages += 2; // admission request and reply
@@ -999,7 +1097,10 @@ impl<'a> Sim<'a> {
                     self.workers[worker].attempted = true;
                     self.out.requests += 1;
                 }
-                if self.admits(ledger, sub, req.worst_case) {
+                // A tombstoned id was released before the root saw its request (design 3.1, A4).
+                let tombstoned = self.strategy == Strategy::Central && self.tombs.contains(&self.workers[worker].attempt);
+                if !tombstoned && self.admits(ledger, sub, req.worst_case) {
+                    self.workers[worker].reservation = self.workers[worker].attempt;
                     let l = &mut self.ledgers[ledger];
                     l.avail -= req.worst_case;
                     l.reserved += req.worst_case;
@@ -1079,7 +1180,13 @@ impl<'a> Sim<'a> {
                 }
                 self.schedule(
                     one_way,
-                    Event::Settle { ledger, sub, worst_case: done.worst_case, actual: done.actual },
+                    Event::Settle {
+                        ledger,
+                        sub,
+                        id: self.workers[worker].reservation,
+                        worst_case: done.worst_case,
+                        actual: done.actual,
+                    },
                 );
                 if let Some(t) = &mut self.trace
                     && let Some(i) = self.workers[worker].open_call.take()
@@ -1088,19 +1195,14 @@ impl<'a> Sim<'a> {
                 }
                 self.schedule(think, Event::Issue { worker });
             }
-            Event::Settle { ledger, sub, worst_case, actual } => {
+            Event::Settle { ledger, sub, id, worst_case, actual } => {
                 // Only Central settles across the link; the others settle at their own ledger.
-                // A lost settlement leaves w reserved at the root (B4 adds the outbox).
+                // A lost settlement keeps w reserved at the root and waits in the outbox (R3.5).
                 if ledger == ROOT && self.strategy == Strategy::Central && !self.delivered(sub, MsgKind::Settlement, true) {
+                    self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Settle { worst_case, actual } });
                     return;
                 }
-                let l = &mut self.ledgers[ledger];
-                l.reserved -= worst_case;
-                l.spent += actual;
-                l.avail += worst_case - actual;
-                self.open_slack -= worst_case - actual;
-                self.out.spent += actual;
-                self.out.spent_per_sub[sub] += actual;
+                self.apply_settlement(ledger, sub, worst_case, actual);
             }
             Event::TopUpAtRoot { sub } => {
                 if !self.delivered(sub, MsgKind::TopUpRequest, true) {
@@ -1172,9 +1274,74 @@ impl<'a> Sim<'a> {
                 }
                 self.known_others[sub] = others;
             }
-            // B3 only counts the timers; B4 and B5 add the strategies' reactions.
-            Event::AdmissionTimeout { .. } => self.out.admission_timeouts += 1,
+            Event::AdmissionTimeout { worker, id } => {
+                // Spec 02 R3.1: an unavailability denial. The worker never starts this attempt's
+                // call, releases its id in case the root reserved it, and retries after 5 s.
+                self.out.admission_timeouts += 1;
+                self.out.unavailable += 1;
+                self.out.attempts += 1;
+                let sub = self.workers[worker].sub;
+                if !self.workers[worker].attempted {
+                    self.workers[worker].attempted = true;
+                    self.out.requests += 1;
+                }
+                if self.starving_since[sub].is_none() {
+                    self.starving_since[sub] = Some(self.now);
+                }
+                self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Release });
+                self.schedule(self.sc.retry_ms * MS, Event::Issue { worker });
+            }
+            // B5 adds Hierarchical's reaction; B4 only counts this timer.
             Event::TopUpTimeout { .. } => self.out.topup_timeouts += 1,
+            Event::OutboxRetry { sub } => {
+                if self.outbox[sub].is_empty() || self.now >= self.end + OUTBOX_GRACE {
+                    self.outbox_timer[sub] = false;
+                    return;
+                }
+                let l = self.root_one_way();
+                for entry in self.outbox[sub].clone() {
+                    self.out.outbox_sent += 1;
+                    self.schedule(l, Event::OutboxAtRoot { sub, entry });
+                }
+                self.schedule(self.sc.outbox_retry_ms * MS, Event::OutboxRetry { sub });
+            }
+            Event::OutboxAtRoot { sub, entry } => {
+                let kind = match entry.kind {
+                    OutboxKind::Settle { .. } => MsgKind::Settlement,
+                    OutboxKind::Release => MsgKind::Release,
+                };
+                if !self.delivered(sub, kind, false) {
+                    return;
+                }
+                // R3.6: applied at most once per id; acknowledged either way.
+                match entry.kind {
+                    OutboxKind::Settle { worst_case, actual } => {
+                        if self.applied_ids.insert(entry.id) {
+                            self.apply_settlement(ROOT, sub, worst_case, actual);
+                        }
+                    }
+                    OutboxKind::Release => {
+                        if let Some(w) = self.orphans.remove(&entry.id) {
+                            let l = &mut self.ledgers[ROOT];
+                            l.reserved -= w;
+                            l.avail += w;
+                            self.applied_ids.insert(entry.id);
+                        } else if !self.applied_ids.contains(&entry.id) {
+                            // Never reserved (its request or a denial's reply was lost): remember it.
+                            self.tombs.insert(entry.id);
+                        }
+                    }
+                }
+                self.out.acks_sent += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::OutboxAck { sub, id: entry.id });
+            }
+            Event::OutboxAck { sub, id } => {
+                if !self.delivered(sub, MsgKind::OutboxAck, false) {
+                    return;
+                }
+                self.outbox[sub].retain(|e| e.id != id);
+            }
         }
     }
 }
@@ -1646,12 +1813,13 @@ mod tests {
         let lost = |k: MsgKind| out.lost[k as usize];
         assert!(lost(MsgKind::AdmissionRequest) > 0);
         assert_eq!(out.admission_timeouts, lost(MsgKind::AdmissionRequest) + lost(MsgKind::AdmissionReply));
-        let (from, to) = (120 * 1_000_000, 420 * 1_000_000);
+        let (from, to): (Micros, Micros) = (120 * 1_000_000, 420 * 1_000_000);
         let sub0 = |w: usize| w < sc.workers_per_sub;
         assert!(!t.calls.iter().any(|c| sub0(c.worker) && (from..to).contains(&c.admitted)), "admitted while cut off");
         // A settlement is lost if it arrives at the root inside the window (trace: arrival time).
+        // Each of those first sends is lost; re-sends from the outbox inside the window are lost too.
         let in_window = t.calls.iter().filter(|c| sub0(c.worker) && (from..to).contains(&c.settled)).count() as u64;
-        assert_eq!(lost(MsgKind::Settlement), in_window);
+        assert!(lost(MsgKind::Settlement) >= in_window);
         assert_eq!(lost(MsgKind::TopUpRequest) + lost(MsgKind::Grant) + lost(MsgKind::SyncReport), 0);
     }
 
@@ -1666,12 +1834,85 @@ mod tests {
         assert_eq!(out.admission_timeouts, 0);
     }
 
+    // ---- spec 02, B4 -------------------------------------------------------
+
+    /// Central under a partition that heals: cut-off workers count unavailability denials and
+    /// resume after heal; every settlement and release drains; every call is charged once.
+    #[test]
+    fn central_recovers_after_heal_and_charges_every_call_once() {
+        let sc = Scenario::skewed().with_partition(cut(&[1, 2, 3], 120, 420));
+        for seed in 1..=3 {
+            let r = reference(&sc, seed);
+            let (out, t) = simulate_traced(&sc, Strategy::Central, seed, &r);
+            assert!(out.unavailable > 0);
+            assert_eq!(out.unavailable, out.admission_timeouts);
+            assert_eq!(out.attempts, out.admitted + out.denials + out.unavailable);
+            assert_eq!((out.held_at_end, out.outbox_left), (0, 0), "seed {seed}: not drained");
+            assert_eq!(t.calls.iter().map(|c| c.actual).sum::<Money>(), out.spent, "a call charged twice or not at all");
+            let after = 420 * 1_000_000;
+            assert!(t.calls.iter().any(|c| c.worker < 15 && c.admitted >= after), "cut-off workers did not resume");
+        }
+    }
+
+    /// A partition to the end of the run: the run still ends, and what is held is reported.
+    #[test]
+    fn central_partition_to_the_end_leaves_held_money_and_ends() {
+        let sc = Scenario::skewed().with_partition(Partition::new([1], 120 * 1_000_000, None));
+        let out = simulate(&sc, Strategy::Central, 1, &reference(&sc, 1));
+        assert!(out.outbox_left > 0 && out.held_at_end > 0);
+    }
+
+    fn central_sim(sc: &Scenario) -> Sim<'_> {
+        Sim::new(sc, Strategy::Central, 1, 1_000_000)
+    }
+
+    /// R3.6: a settlement re-sent after a lost acknowledgement is applied once.
+    #[test]
+    fn outbox_settlement_is_applied_once() {
+        let sc = Scenario::uniform();
+        let mut sim = central_sim(&sc);
+        sim.ledgers[ROOT].avail -= 40_000;
+        sim.ledgers[ROOT].reserved += 40_000;
+        let entry = OutboxEntry { id: 7, kind: OutboxKind::Settle { worst_case: 40_000, actual: 25_000 } };
+        sim.outbox[0].push(entry);
+        sim.handle(Event::OutboxAtRoot { sub: 0, entry });
+        sim.handle(Event::OutboxAtRoot { sub: 0, entry }); // the re-send after a lost ack
+        assert_eq!(sim.ledgers[ROOT], Ledger { avail: 1_000_000 - 25_000, reserved: 0, spent: 25_000 });
+        assert_eq!((sim.out.spent, sim.out.acks_sent), (25_000, 2));
+        sim.handle(Event::OutboxAck { sub: 0, id: 7 });
+        assert!(sim.outbox[0].is_empty());
+        sim.check_conservation();
+    }
+
+    /// R3.1: a release frees an orphaned reservation once; a release for an id the root never
+    /// reserved leaves a tombstone, and a later request with that id is denied.
+    #[test]
+    fn release_frees_an_orphan_and_tombstones_an_unknown_id() {
+        let sc = Scenario::uniform();
+        let mut sim = central_sim(&sc);
+        sim.ledgers[ROOT].avail -= 30_000;
+        sim.ledgers[ROOT].reserved += 30_000;
+        sim.orphans.insert(3, 30_000);
+        let release = |id| OutboxEntry { id, kind: OutboxKind::Release };
+        sim.handle(Event::OutboxAtRoot { sub: 0, entry: release(3) });
+        sim.handle(Event::OutboxAtRoot { sub: 0, entry: release(3) });
+        assert_eq!(sim.ledgers[ROOT], Ledger { avail: 1_000_000, reserved: 0, spent: 0 });
+        assert!(!sim.tombs.contains(&3), "an applied release is not a tombstone");
+        sim.handle(Event::OutboxAtRoot { sub: 0, entry: release(9) });
+        assert!(sim.tombs.contains(&9));
+        sim.workers[0].attempt = 9;
+        sim.handle(Event::Decide { worker: 0 });
+        assert_eq!((sim.out.admitted, sim.out.denials), (0, 1), "a tombstoned id must be denied");
+        assert_eq!(sim.ledgers[ROOT].reserved, 0);
+    }
+
     #[test]
     fn no_partition_loses_nothing() {
         let sc = Scenario::skewed();
         for s in Strategy::COMPARED {
             let out = simulate(&sc, s, 1, &reference(&sc, 1));
             assert_eq!((out.lost_messages(), out.admission_timeouts, out.topup_timeouts, out.orphaned_reservations), (0, 0, 0, 0));
+            assert_eq!((out.unavailable, out.outbox_sent, out.acks_sent, out.held_at_end, out.outbox_left), (0, 0, 0, 0, 0));
         }
     }
 
