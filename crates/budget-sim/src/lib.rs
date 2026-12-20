@@ -59,6 +59,9 @@ pub struct Scenario {
     pub sync_ms: u64,
     /// Spec 02: intervals in which links between sub-agents and the root are cut. Empty in spec 01.
     pub partitions: Vec<Partition>,
+    /// Spec 02 R3: how long a sender waits for a reply from across the cut before it gives up.
+    /// Used only when a message is lost; must exceed every round trip (checked in `with_partition`).
+    pub timeout_ms: u64,
 }
 
 /// Spec 02 R2.1: the links between the sub-agents of the given demand ranks and the root are cut
@@ -112,6 +115,7 @@ impl Scenario {
             backoff_ms: 30_000,
             sync_ms: 1_000,
             partitions: Vec::new(),
+            timeout_ms: 2_000,
         }
     }
 
@@ -137,6 +141,10 @@ impl Scenario {
         assert!(!p.ranks.is_empty(), "a partition must cut off at least one sub-agent");
         assert!(p.ranks.iter().all(|r| (1..=self.sub_agents).contains(r)), "ranks must be in 1..={}", self.sub_agents);
         assert!(p.end.is_none_or(|end| end > p.start), "a partition must end after it starts");
+        // A reply is late only if it is lost: with a timeout above every round trip, a sender
+        // whose reply is delivered never times out (design 3.1).
+        let round_trip = self.local_rtt_ms + 2 * self.root_one_way_ms;
+        assert!(self.timeout_ms > round_trip, "timeout {} ms must exceed the round trip {round_trip} ms", self.timeout_ms);
         self.partitions.push(p);
         self
     }
@@ -332,7 +340,37 @@ pub struct RunResult {
     pub entitlement_per_sub: Vec<Money>,
     /// Largest possible worst case of one call; the unit of the budget-scale metrics.
     pub max_worst_case: Money,
+    /// Spec 02: messages lost on a cut link, by kind (index: `MsgKind as usize`). All 0 in spec 01.
+    pub lost: [u64; MsgKind::COUNT],
+    /// Spec 02, Central: reservations whose admission reply was lost; the call never runs.
+    pub orphaned_reservations: u64,
+    /// Spec 02: admission requests (Central) and top-ups (Hierarchical) that timed out.
+    pub admission_timeouts: u64,
+    pub topup_timeouts: u64,
     pub end: Micros,
+}
+
+/// Messages between a sub-agent ledger and the root, which a partition can lose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsgKind {
+    AdmissionRequest,
+    AdmissionReply,
+    Settlement,
+    TopUpRequest,
+    Grant,
+    SyncReport,
+    SyncReply,
+}
+
+impl MsgKind {
+    pub const COUNT: usize = 7;
+}
+
+impl RunResult {
+    /// All messages lost on cut links.
+    pub fn lost_messages(&self) -> u64 {
+        self.lost.iter().sum()
+    }
 }
 
 /// Event log of one run, for the presentation's replay. The metrics do not use it.
@@ -540,6 +578,10 @@ enum Event {
     SyncAtRoot { sub: usize, committed: Money },
     /// Optimistic: the root's sum of the other sub-agents' reports reaches the sub-agent.
     SyncReply { sub: usize, others: Money },
+    /// Spec 02, Central: a worker's admission request or its reply was lost; its timer fires.
+    AdmissionTimeout { worker: usize },
+    /// Spec 02, Hierarchical: a top-up request or its grant was lost; the sub-agent's timer fires.
+    TopUpTimeout { sub: usize },
 }
 
 /// Heap entry; `seq` breaks ties so runs are deterministic.
@@ -692,6 +734,10 @@ impl<'a> Sim<'a> {
                 timeline: Vec::new(),
                 entitlement_per_sub: Vec::new(),
                 max_worst_case: sc.max_worst_case(),
+                lost: [0; MsgKind::COUNT],
+                orphaned_reservations: 0,
+                admission_timeouts: 0,
+                topup_timeouts: 0,
                 end: 0,
             },
         };
@@ -874,6 +920,26 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// Spec 02 R2.1: whether a message between sub-agent `sub` and the root, arriving now, is
+    /// delivered. A lost one is counted; one already counted in `root_messages` when it was sent
+    /// is taken out of that count again, so `root_messages` stays the delivered messages.
+    fn delivered(&mut self, sub: usize, kind: MsgKind, counted_at_send: bool) -> bool {
+        if self.sc.link_up(sub, self.now) {
+            return true;
+        }
+        self.out.lost[kind as usize] += 1;
+        if counted_at_send {
+            self.out.root_messages -= 1;
+        }
+        false
+    }
+
+    /// Schedules the timer of a message sent `ago` µs before now, set to fire `timeout_ms` after sending.
+    fn schedule_timeout(&mut self, ago: Micros, event: Event) {
+        let after = (self.sc.timeout_ms * MS).saturating_sub(ago);
+        self.schedule(after, event);
+    }
+
     /// Hierarchical (R3.3): ask the root for a top-up when below two maximum
     /// worst cases, unless a request is outstanding or the sub-agent backs off.
     fn maybe_request_topup(&mut self, sub: usize) {
@@ -907,6 +973,25 @@ impl<'a> Sim<'a> {
                 let back = self.one_way();
                 let now = self.now;
                 if self.strategy == Strategy::Central {
+                    // Spec 02: the request may be lost, or the root decides and its reply is lost.
+                    // Either way the worker learns nothing and its timer fires (B4 reacts to it).
+                    if !self.delivered(sub, MsgKind::AdmissionRequest, false) {
+                        self.schedule_timeout(back, Event::AdmissionTimeout { worker });
+                        return;
+                    }
+                    if !self.sc.link_up(sub, now + back) {
+                        self.out.root_messages += 1; // the request
+                        self.out.lost[MsgKind::AdmissionReply as usize] += 1;
+                        if self.admits(ledger, sub, req.worst_case) {
+                            // Reserved at the root, but the call never runs; B4 releases it.
+                            let l = &mut self.ledgers[ledger];
+                            l.avail -= req.worst_case;
+                            l.reserved += req.worst_case;
+                            self.out.orphaned_reservations += 1;
+                        }
+                        self.schedule_timeout(back, Event::AdmissionTimeout { worker });
+                        return;
+                    }
                     self.out.root_messages += 2; // admission request and reply
                 }
                 self.out.attempts += 1;
@@ -1004,6 +1089,11 @@ impl<'a> Sim<'a> {
                 self.schedule(think, Event::Issue { worker });
             }
             Event::Settle { ledger, sub, worst_case, actual } => {
+                // Only Central settles across the link; the others settle at their own ledger.
+                // A lost settlement leaves w reserved at the root (B4 adds the outbox).
+                if ledger == ROOT && self.strategy == Strategy::Central && !self.delivered(sub, MsgKind::Settlement, true) {
+                    return;
+                }
                 let l = &mut self.ledgers[ledger];
                 l.reserved -= worst_case;
                 l.spent += actual;
@@ -1013,6 +1103,11 @@ impl<'a> Sim<'a> {
                 self.out.spent_per_sub[sub] += actual;
             }
             Event::TopUpAtRoot { sub } => {
+                if !self.delivered(sub, MsgKind::TopUpRequest, true) {
+                    let l = self.root_one_way();
+                    self.schedule_timeout(l, Event::TopUpTimeout { sub });
+                    return;
+                }
                 let size = self.budget / (self.sc.topup_divisor as Money * self.sc.sub_agents as Money);
                 let amount = size.min(self.ledgers[ROOT].avail);
                 self.ledgers[ROOT].avail -= amount;
@@ -1022,6 +1117,12 @@ impl<'a> Sim<'a> {
                 self.schedule(l, Event::Grant { sub, amount });
             }
             Event::Grant { sub, amount } => {
+                // A lost grant stays in in_flight, so conservation holds (B5 re-sends it).
+                if !self.delivered(sub, MsgKind::Grant, true) {
+                    let l = self.root_one_way();
+                    self.schedule_timeout(2 * l, Event::TopUpTimeout { sub });
+                    return;
+                }
                 self.in_flight -= amount;
                 self.topup_pending[sub] = false;
                 if amount > 0 {
@@ -1054,6 +1155,10 @@ impl<'a> Sim<'a> {
                 self.schedule(self.sc.sync_ms * MS, Event::SyncTick);
             }
             Event::SyncAtRoot { sub, committed } => {
+                // A lost report: the root keeps the last one it got, and sends no reply.
+                if !self.delivered(sub, MsgKind::SyncReport, true) {
+                    return;
+                }
                 self.reported[sub] = committed;
                 let others = self.reported.iter().sum::<Money>() - committed;
                 self.out.root_messages += 1;
@@ -1061,8 +1166,15 @@ impl<'a> Sim<'a> {
                 self.schedule(l, Event::SyncReply { sub, others });
             }
             Event::SyncReply { sub, others } => {
+                // A lost reply: the sub-agent keeps its last view (R3.4).
+                if !self.delivered(sub, MsgKind::SyncReply, true) {
+                    return;
+                }
                 self.known_others[sub] = others;
             }
+            // B3 only counts the timers; B4 and B5 add the strategies' reactions.
+            Event::AdmissionTimeout { .. } => self.out.admission_timeouts += 1,
+            Event::TopUpTimeout { .. } => self.out.topup_timeouts += 1,
         }
     }
 }
@@ -1492,6 +1604,83 @@ mod tests {
         assert!(!two.link_up(0, 15 * s) && two.link_up(0, 25 * s) && !two.link_up(0, 35 * s));
         assert!(Scenario::skewed().partitions.is_empty(), "spec 01 scenarios have no partition");
         assert!((0..10).all(|sub| Scenario::uniform().link_up(sub, 0)));
+    }
+
+    // ---- spec 02, B3 -------------------------------------------------------
+
+    fn cut(ranks: &[usize], from_s: u64, to_s: u64) -> Partition {
+        Partition::new(ranks.iter().copied(), from_s * 1_000_000, Some(to_s * 1_000_000))
+    }
+
+    /// StaticQuota sends nothing to the root, so a partition changes nothing (design E2).
+    #[test]
+    fn static_quota_is_unaffected_by_a_partition() {
+        for seed in 1..=3 {
+            let sc = Scenario::skewed();
+            let r = reference(&sc, seed);
+            let cut_sc = sc.clone().with_partition(cut(&[1, 2, 3], 120, 420));
+            assert_eq!(simulate(&cut_sc, Strategy::StaticQuota, seed, &r), simulate(&sc, Strategy::StaticQuota, seed, &r));
+        }
+    }
+
+    /// Optimistic reports every 1 s and the report arrives 20 ms later: a report is lost exactly
+    /// when it is sent at 120 s ... 419 s, 300 per cut sub-agent, and no reply is sent for it.
+    #[test]
+    fn optimistic_reports_are_lost_exactly_in_the_window() {
+        let sc = Scenario::skewed().with_partition(cut(&[1, 2], 120, 420));
+        let out = simulate(&sc, Strategy::Optimistic, 1, &reference(&sc, 1));
+        assert_eq!(out.lost[MsgKind::SyncReport as usize], 600);
+        assert_eq!(out.lost_messages(), 600, "{:?}", out.lost);
+        let base = simulate(&Scenario::skewed(), Strategy::Optimistic, 1, &reference(&sc, 1));
+        // Each lost report also means one reply that is never sent.
+        assert_eq!(base.root_messages - out.root_messages, 2 * 600);
+    }
+
+    /// Central: every message of a cut-off sub-agent that arrives in the window is lost, each lost
+    /// request or reply starts exactly one timer, and no call of that sub-agent is admitted in it.
+    #[test]
+    fn central_loses_requests_replies_and_settlements_in_the_window() {
+        let sc = Scenario::skewed().with_partition(cut(&[1], 120, 420));
+        let r = reference(&sc, 1);
+        let (out, t) = simulate_traced(&sc, Strategy::Central, 1, &r);
+        let lost = |k: MsgKind| out.lost[k as usize];
+        assert!(lost(MsgKind::AdmissionRequest) > 0);
+        assert_eq!(out.admission_timeouts, lost(MsgKind::AdmissionRequest) + lost(MsgKind::AdmissionReply));
+        let (from, to) = (120 * 1_000_000, 420 * 1_000_000);
+        let sub0 = |w: usize| w < sc.workers_per_sub;
+        assert!(!t.calls.iter().any(|c| sub0(c.worker) && (from..to).contains(&c.admitted)), "admitted while cut off");
+        // A settlement is lost if it arrives at the root inside the window (trace: arrival time).
+        let in_window = t.calls.iter().filter(|c| sub0(c.worker) && (from..to).contains(&c.settled)).count() as u64;
+        assert_eq!(lost(MsgKind::Settlement), in_window);
+        assert_eq!(lost(MsgKind::TopUpRequest) + lost(MsgKind::Grant) + lost(MsgKind::SyncReport), 0);
+    }
+
+    /// Hierarchical: each lost top-up request or grant starts one timer; conservation (asserted at
+    /// the end of every run) holds with the lost grants still in flight.
+    #[test]
+    fn hierarchical_lost_top_ups_start_timers() {
+        let sc = Scenario::skewed().with_partition(cut(&[1, 2, 3], 120, 420));
+        let out = simulate(&sc, Strategy::Hierarchical, 1, &reference(&sc, 1));
+        assert!(out.lost[MsgKind::TopUpRequest as usize] > 0);
+        assert_eq!(out.topup_timeouts, out.lost[MsgKind::TopUpRequest as usize] + out.lost[MsgKind::Grant as usize]);
+        assert_eq!(out.admission_timeouts, 0);
+    }
+
+    #[test]
+    fn no_partition_loses_nothing() {
+        let sc = Scenario::skewed();
+        for s in Strategy::COMPARED {
+            let out = simulate(&sc, s, 1, &reference(&sc, 1));
+            assert_eq!((out.lost_messages(), out.admission_timeouts, out.topup_timeouts, out.orphaned_reservations), (0, 0, 0, 0));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "must exceed the round trip")]
+    fn partition_rejects_a_timeout_below_the_round_trip() {
+        let mut sc = Scenario::skewed().with_root_latency(300);
+        sc.timeout_ms = 500;
+        let _ = sc.with_partition(cut(&[1], 10, 20));
     }
 
     #[test]
