@@ -18,3 +18,4 @@ docs/simulations/*/video/
 tools/video/node_modules/
 tools/video/package-lock.json
 tools/video/piper/
+__pycache__/
