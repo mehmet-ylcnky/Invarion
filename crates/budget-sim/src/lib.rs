@@ -354,13 +354,17 @@ pub struct RunResult {
     /// but neither denials nor false denials: attempts = admitted + denials + unavailable.
     pub unavailable: u64,
     /// Spec 02, Central: settlements and releases sent from the outbox (first sends and
-    /// re-sends), and acknowledgements sent by the root. Not in `root_messages`.
+    /// re-sends). Spec 02, Hierarchical: grants re-sent by the root. Acknowledgements of both.
+    /// None of these are in `root_messages`.
     pub outbox_sent: u64,
+    pub grants_resent: u64,
     pub acks_sent: u64,
     /// Spec 02: money still reserved at the end of the run, and outbox entries never acknowledged
     /// (both 0 unless a partition lasts to the end of the run).
     pub held_at_end: Money,
     pub outbox_left: u64,
+    /// Spec 02, Hierarchical: grants sent but never received, at the end of the run.
+    pub in_flight_at_end: Money,
     pub end: Micros,
 }
 
@@ -378,10 +382,12 @@ pub enum MsgKind {
     Release,
     /// Central: the root's acknowledgement of a settlement or release from the outbox.
     OutboxAck,
+    /// Hierarchical: a sub-agent's acknowledgement of a re-sent grant.
+    GrantAck,
 }
 
 impl MsgKind {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 }
 
 /// Spec 02 R3.5, R3.6: a Central settlement or release waiting for the root's acknowledgement.
@@ -603,8 +609,13 @@ enum Event {
     Settle { ledger: usize, sub: usize, id: u64, worst_case: Money, actual: Money },
     /// Hierarchical: a sub-agent's top-up request reaches the root.
     TopUpAtRoot { sub: usize },
-    /// Hierarchical: the root's grant (possibly 0) reaches the sub-agent.
-    Grant { sub: usize, amount: Money },
+    /// Hierarchical: the root's grant (possibly 0) reaches the sub-agent. Spec 02: `id` names the
+    /// grant, `resent` marks a re-send after a loss (acknowledged by the sub-agent).
+    Grant { sub: usize, amount: Money, id: u64, resent: bool },
+    /// Spec 02, Hierarchical: the root's re-send timer for an unacknowledged grant.
+    GrantResend { sub: usize, id: u64 },
+    /// Spec 02, Hierarchical: the sub-agent's acknowledgement of grant `id` reaches the root.
+    GrantAck { sub: usize, id: u64 },
     /// Hierarchical: a sub-agent's 30 s back-off after a zero grant ends.
     BackoffEnd { sub: usize },
     /// Optimistic: every sub-agent sends its committed amount to the root.
@@ -713,6 +724,10 @@ struct Sim<'a> {
     /// Spec 02, Central, per sub-agent: its outbox, and whether its retry timer is running.
     outbox: Vec<Vec<OutboxEntry>>,
     outbox_timer: Vec<bool>,
+    /// Spec 02, Hierarchical: grants whose first send was lost (id → sub-agent, amount), re-sent
+    /// until acknowledged, and those of them a sub-agent has applied (each at most once).
+    unacked_grants: BTreeMap<u64, (usize, Money)>,
+    applied_grants: BTreeSet<u64>,
     out: RunResult,
 }
 
@@ -765,6 +780,8 @@ impl<'a> Sim<'a> {
             tombs: BTreeSet::new(),
             outbox: vec![Vec::new(); sc.sub_agents],
             outbox_timer: vec![false; sc.sub_agents],
+            unacked_grants: BTreeMap::new(),
+            applied_grants: BTreeSet::new(),
             out: RunResult {
                 scenario: sc.name,
                 strategy,
@@ -804,9 +821,11 @@ impl<'a> Sim<'a> {
                 topup_timeouts: 0,
                 unavailable: 0,
                 outbox_sent: 0,
+                grants_resent: 0,
                 acks_sent: 0,
                 held_at_end: 0,
                 outbox_left: 0,
+                in_flight_at_end: 0,
                 end: 0,
             },
         };
@@ -891,6 +910,7 @@ impl<'a> Sim<'a> {
         self.out.exhaustion = self.out.exhaustion.min(self.end);
         self.out.held_at_end = self.ledgers.iter().map(|l| l.reserved).sum();
         self.out.outbox_left = self.outbox.iter().map(|o| o.len() as u64).sum();
+        self.out.in_flight_at_end = self.in_flight;
         self.out.end = self.now;
     }
 
@@ -1216,13 +1236,30 @@ impl<'a> Sim<'a> {
                 self.in_flight += amount;
                 self.out.root_messages += 1;
                 let l = self.root_one_way();
-                self.schedule(l, Event::Grant { sub, amount });
+                let id = self.next_id;
+                self.next_id += 1;
+                self.schedule(l, Event::Grant { sub, amount, id, resent: false });
             }
-            Event::Grant { sub, amount } => {
-                // A lost grant stays in in_flight, so conservation holds (B5 re-sends it).
-                if !self.delivered(sub, MsgKind::Grant, true) {
-                    let l = self.root_one_way();
-                    self.schedule_timeout(2 * l, Event::TopUpTimeout { sub });
+            Event::Grant { sub, amount, id, resent } => {
+                let l = self.root_one_way();
+                if !self.delivered(sub, MsgKind::Grant, !resent) {
+                    if !resent {
+                        // The sub-agent's top-up timer fires; the root re-sends a grant that
+                        // carries money until it is acknowledged. It stays in in_flight meanwhile.
+                        self.schedule_timeout(2 * l, Event::TopUpTimeout { sub });
+                        if amount > 0 {
+                            self.unacked_grants.insert(id, (sub, amount));
+                            self.schedule_timeout(l, Event::GrantResend { sub, id });
+                        }
+                    }
+                    return;
+                }
+                if resent {
+                    self.out.acks_sent += 1;
+                    self.schedule(l, Event::GrantAck { sub, id });
+                }
+                // Only grants that were re-sent can arrive twice; apply each id once (R3.3).
+                if self.unacked_grants.contains_key(&id) && !self.applied_grants.insert(id) {
                     return;
                 }
                 self.in_flight -= amount;
@@ -1291,8 +1328,37 @@ impl<'a> Sim<'a> {
                 self.queue_outbox(sub, OutboxEntry { id, kind: OutboxKind::Release });
                 self.schedule(self.sc.retry_ms * MS, Event::Issue { worker });
             }
-            // B5 adds Hierarchical's reaction; B4 only counts this timer.
-            Event::TopUpTimeout { .. } => self.out.topup_timeouts += 1,
+            Event::TopUpTimeout { sub } => {
+                // Spec 02 R3.3: a top-up without an answer has failed; back off as after a zero
+                // grant. The sub-agent keeps admitting from its own balance meanwhile.
+                self.out.topup_timeouts += 1;
+                if !self.topup_pending[sub] {
+                    return; // answered meanwhile (a re-sent grant arrived first)
+                }
+                self.topup_pending[sub] = false;
+                if self.now < self.end && !self.backing_off[sub] {
+                    self.backing_off[sub] = true;
+                    let backoff = self.sc.backoff_ms * MS;
+                    self.schedule(backoff, Event::BackoffEnd { sub });
+                }
+            }
+            Event::GrantResend { sub, id } => {
+                let Some(&(_, amount)) = self.unacked_grants.get(&id) else {
+                    return; // acknowledged
+                };
+                if self.now >= self.end + OUTBOX_GRACE {
+                    return; // left in in_flight and reported (in_flight_at_end)
+                }
+                self.out.grants_resent += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::Grant { sub, amount, id, resent: true });
+                self.schedule(self.sc.timeout_ms * MS, Event::GrantResend { sub, id });
+            }
+            Event::GrantAck { sub, id } => {
+                if self.delivered(sub, MsgKind::GrantAck, false) {
+                    self.unacked_grants.remove(&id);
+                }
+            }
             Event::OutboxRetry { sub } => {
                 if self.outbox[sub].is_empty() || self.now >= self.end + OUTBOX_GRACE {
                     self.outbox_timer[sub] = false;
@@ -1652,13 +1718,13 @@ mod tests {
         assert_eq!(sim.out.root_messages, 1);
         sim.handle(Event::TopUpAtRoot { sub: 0 }); // B / (4K) = 50,000
         assert_eq!((sim.ledgers[ROOT].avail, sim.in_flight, sim.out.root_messages), (150_000, 50_000, 2));
-        sim.handle(Event::Grant { sub: 0, amount: 50_000 });
+        sim.handle(Event::Grant { sub: 0, amount: 50_000, id: 1, resent: false });
         assert_eq!((sim.ledgers[1].avail, sim.in_flight), (140_000, 0));
         assert!(!sim.topup_pending[0], "140,000 ≥ 109,440: no new request");
         sim.check_conservation();
         // A zero grant starts the back-off.
         sim.topup_pending[1] = true;
-        sim.handle(Event::Grant { sub: 1, amount: 0 });
+        sim.handle(Event::Grant { sub: 1, amount: 0, id: 2, resent: false });
         assert!(sim.backing_off[1] && !sim.topup_pending[1]);
     }
 
@@ -1906,6 +1972,104 @@ mod tests {
         assert_eq!(sim.ledgers[ROOT].reserved, 0);
     }
 
+    // ---- spec 02, B5 -------------------------------------------------------
+
+    /// Hierarchical under a partition that heals: cut-off sub-agents keep spending their own
+    /// balance, failed top-ups back off, and every lost grant is delivered and acknowledged.
+    #[test]
+    fn hierarchical_keeps_spending_locally_and_drains_after_heal() {
+        let sc = Scenario::skewed().with_partition(cut(&[1, 2, 3], 120, 420));
+        for seed in 1..=3 {
+            let (out, t) = simulate_traced(&sc, Strategy::Hierarchical, seed, &reference(&sc, seed));
+            assert!(out.topup_timeouts > 0, "seed {seed}");
+            let (from, to): (Micros, Micros) = (120 * 1_000_000, 420 * 1_000_000);
+            assert!(t.calls.iter().any(|c| c.worker < 15 && (from..to).contains(&c.admitted)), "seed {seed}: no local admissions");
+            assert_eq!((out.in_flight_at_end, out.unavailable), (0, 0), "seed {seed}");
+            assert_eq!(t.calls.iter().map(|c| c.actual).sum::<Money>(), out.spent, "seed {seed}");
+        }
+    }
+
+    /// R3.3: a lost grant is re-sent until acknowledged and applied once.
+    #[test]
+    fn lost_grant_is_resent_and_applied_once() {
+        let s = 1_000_000;
+        let sc = Scenario::uniform().with_partition(cut(&[1], 10, 20));
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 1_000_000);
+        let (avail0, root0) = (sim.ledgers[1].avail, sim.ledgers[ROOT].avail);
+        sim.ledgers[ROOT].avail -= 50_000;
+        sim.in_flight += 50_000;
+        sim.topup_pending[0] = true;
+        sim.out.root_messages = 2; // the request and the grant, counted when sent
+        sim.now = 15 * s; // inside the partition: the first send is lost
+        sim.handle(Event::Grant { sub: 0, amount: 50_000, id: 77, resent: false });
+        assert_eq!((sim.ledgers[1].avail, sim.in_flight), (avail0, 50_000));
+        assert!(sim.unacked_grants.contains_key(&77));
+        sim.check_conservation();
+        sim.now = 25 * s; // healed
+        sim.handle(Event::GrantResend { sub: 0, id: 77 });
+        assert_eq!(sim.out.grants_resent, 1);
+        let grant = Event::Grant { sub: 0, amount: 50_000, id: 77, resent: true };
+        sim.handle(grant);
+        sim.handle(grant); // a second re-send arrives too
+        assert_eq!((sim.ledgers[1].avail, sim.in_flight, sim.out.acks_sent), (avail0 + 50_000, 0, 2));
+        sim.handle(Event::GrantAck { sub: 0, id: 77 });
+        assert!(sim.unacked_grants.is_empty());
+        sim.handle(Event::GrantResend { sub: 0, id: 77 }); // acknowledged: no more re-sends
+        assert_eq!(sim.out.grants_resent, 1);
+        assert_eq!(sim.ledgers[ROOT].avail, root0 - 50_000);
+        sim.check_conservation();
+    }
+
+    /// R3.3: a top-up that times out fails and backs off; a second timer does not back off twice.
+    #[test]
+    fn topup_timeout_backs_off_once() {
+        let sc = Scenario::uniform();
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 1_000_000);
+        sim.topup_pending[0] = true;
+        sim.handle(Event::TopUpTimeout { sub: 0 });
+        assert!(!sim.topup_pending[0] && sim.backing_off[0]);
+        let queued = sim.queue.len();
+        sim.handle(Event::TopUpTimeout { sub: 0 });
+        assert_eq!((sim.queue.len(), sim.out.topup_timeouts), (queued, 2));
+    }
+
+    /// R3.4: while cut off, the root keeps a sub-agent's last report and sends no reply.
+    #[test]
+    fn optimistic_root_keeps_the_last_report_while_cut() {
+        let s = 1_000_000;
+        let sc = Scenario::uniform().with_partition(cut(&[1], 10, 20));
+        let mut sim = Sim::new(&sc, Strategy::Optimistic, 1, 1_000_000);
+        sim.reported[0] = 5_000;
+        sim.out.root_messages = 2; // the report and the reply, counted when sent
+        sim.now = 15 * s;
+        let queued = sim.queue.len();
+        sim.handle(Event::SyncAtRoot { sub: 0, committed: 9_000 });
+        assert_eq!((sim.reported[0], sim.queue.len()), (5_000, queued));
+        sim.known_others[0] = 1_234;
+        sim.handle(Event::SyncReply { sub: 0, others: 4_321 });
+        assert_eq!(sim.known_others[0], 1_234);
+    }
+
+    /// Design E2 over every partition shape of the protocol: StaticQuota never notices.
+    #[test]
+    fn static_quota_is_unaffected_by_any_partition() {
+        let s = 1_000_000;
+        let shapes = [
+            cut(&[8, 9, 10], 120, 420),
+            Partition::full_outage(10, 120 * s, Some(240 * s)),
+            Partition::new([1, 2, 3, 4, 5], 120 * s, None),
+            cut(&[1], 450, 750),
+        ];
+        for base in [Scenario::skewed(), Scenario::uniform()] {
+            let r = reference(&base, 2);
+            let plain = simulate(&base, Strategy::StaticQuota, 2, &r);
+            for p in &shapes {
+                let sc = base.clone().with_partition(p.clone());
+                assert_eq!(simulate(&sc, Strategy::StaticQuota, 2, &r), plain, "{p:?}");
+            }
+        }
+    }
+
     #[test]
     fn no_partition_loses_nothing() {
         let sc = Scenario::skewed();
@@ -1913,6 +2077,7 @@ mod tests {
             let out = simulate(&sc, s, 1, &reference(&sc, 1));
             assert_eq!((out.lost_messages(), out.admission_timeouts, out.topup_timeouts, out.orphaned_reservations), (0, 0, 0, 0));
             assert_eq!((out.unavailable, out.outbox_sent, out.acks_sent, out.held_at_end, out.outbox_left), (0, 0, 0, 0, 0));
+            assert_eq!((out.grants_resent, out.in_flight_at_end), (0, 0));
         }
     }
 
