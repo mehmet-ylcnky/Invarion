@@ -57,6 +57,34 @@ pub struct Scenario {
     pub backoff_ms: u64,
     /// Optimistic: sync period (R3.4).
     pub sync_ms: u64,
+    /// Spec 02: intervals in which links between sub-agents and the root are cut. Empty in spec 01.
+    pub partitions: Vec<Partition>,
+}
+
+/// Spec 02 R2.1: the links between the sub-agents of the given demand ranks and the root are cut
+/// from `start` (inclusive) to `end` (exclusive); `end = None` means until the end of the run.
+/// Links between a worker and its own sub-agent's ledger are never cut (R2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Partition {
+    /// Demand ranks of the cut-off sub-agents, 1 = highest demand.
+    pub ranks: Vec<usize>,
+    pub start: Micros,
+    pub end: Option<Micros>,
+}
+
+impl Partition {
+    pub fn new(ranks: impl IntoIterator<Item = usize>, start: Micros, end: Option<Micros>) -> Self {
+        Self { ranks: ranks.into_iter().collect(), start, end }
+    }
+
+    /// A partition that cuts every one of `sub_agents` sub-agents off from the root.
+    pub fn full_outage(sub_agents: usize, start: Micros, end: Option<Micros>) -> Self {
+        Self::new(1..=sub_agents, start, end)
+    }
+
+    fn cuts(&self, sub: usize, t: Micros) -> bool {
+        self.ranks.contains(&(sub + 1)) && t >= self.start && self.end.is_none_or(|end| t < end)
+    }
 }
 
 impl Scenario {
@@ -83,6 +111,7 @@ impl Scenario {
             topup_divisor: 4,
             backoff_ms: 30_000,
             sync_ms: 1_000,
+            partitions: Vec::new(),
         }
     }
 
@@ -101,6 +130,20 @@ impl Scenario {
 
     pub fn workers(&self) -> usize {
         self.sub_agents * self.workers_per_sub
+    }
+
+    /// Adds a partition after checking it against this scenario (spec 02 R2).
+    pub fn with_partition(mut self, p: Partition) -> Self {
+        assert!(!p.ranks.is_empty(), "a partition must cut off at least one sub-agent");
+        assert!(p.ranks.iter().all(|r| (1..=self.sub_agents).contains(r)), "ranks must be in 1..={}", self.sub_agents);
+        assert!(p.end.is_none_or(|end| end > p.start), "a partition must end after it starts");
+        self.partitions.push(p);
+        self
+    }
+
+    /// Whether the link between sub-agent `sub` (index 0 = rank 1) and the root delivers at time `t`.
+    pub fn link_up(&self, sub: usize, t: Micros) -> bool {
+        !self.partitions.iter().any(|p| p.cuts(sub, t))
     }
 
     /// Largest possible worst case of one call.
@@ -1418,6 +1461,49 @@ mod tests {
                 assert_eq!(!t.grants.is_empty(), s == Strategy::Hierarchical, "{s:?}");
             }
         }
+    }
+
+    // ---- spec 02, B2 -------------------------------------------------------
+
+    #[test]
+    fn link_up_on_the_edges_of_a_partition() {
+        let s = 1_000_000;
+        let sc = Scenario::skewed().with_partition(Partition::new([1, 3], 120 * s, Some(420 * s)));
+        assert!(sc.link_up(0, 120 * s - 1), "before the start");
+        assert!(!sc.link_up(0, 120 * s), "start is inclusive");
+        assert!(!sc.link_up(2, 300 * s), "rank 3 is cut");
+        assert!(sc.link_up(1, 300 * s), "rank 2 is not cut");
+        assert!(!sc.link_up(0, 420 * s - 1), "just before the end");
+        assert!(sc.link_up(0, 420 * s), "end is exclusive");
+    }
+
+    #[test]
+    fn partition_to_the_end_and_full_outage() {
+        let s = 1_000_000;
+        let open = Scenario::skewed().with_partition(Partition::new([2], 100 * s, None));
+        assert!(!open.link_up(1, 899 * s) && !open.link_up(1, Micros::MAX), "no end: cut until the run ends");
+        assert!(open.link_up(0, 500 * s));
+        let full = Scenario::skewed().with_partition(Partition::full_outage(10, 120 * s, Some(240 * s)));
+        assert!((0..10).all(|sub| !full.link_up(sub, 200 * s)), "every sub-agent is cut");
+        assert!((0..10).all(|sub| full.link_up(sub, 240 * s)));
+        let two = Scenario::skewed()
+            .with_partition(Partition::new([1], 10 * s, Some(20 * s)))
+            .with_partition(Partition::new([1], 30 * s, Some(40 * s)));
+        assert!(!two.link_up(0, 15 * s) && two.link_up(0, 25 * s) && !two.link_up(0, 35 * s));
+        assert!(Scenario::skewed().partitions.is_empty(), "spec 01 scenarios have no partition");
+        assert!((0..10).all(|sub| Scenario::uniform().link_up(sub, 0)));
+    }
+
+    #[test]
+    #[should_panic(expected = "ranks must be in 1..=10")]
+    fn partition_rejects_an_unknown_rank() {
+        let _ = Scenario::skewed().with_partition(Partition::new([11], 0, None));
+    }
+
+    #[test]
+    #[should_panic(expected = "must end after it starts")]
+    fn partition_rejects_an_empty_interval() {
+        let _ = Scenario::skewed().with_partition(Partition::new([1], 5, Some(5)));
     }
 
     #[test]
