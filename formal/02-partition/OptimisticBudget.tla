@@ -13,9 +13,9 @@
 (* - Time is not modelled. sinceSync[i] < S stands in for the sync period: *)
 (*   while the channel is up, i admits at most S calls between two syncs.  *)
 (* - Cut (once, if CutAllowed) disables Sync for the rest of the behaviour.*)
-(*   Time goes on but no sync happens, so the S limit no longer applies.   *)
-(*   c0 records the committed total at the cut, for the bound in design    *)
-(*   section 1 (checked in task A3).                                       *)
+(*   Time goes on but no sync happens, so the S limit no longer applies    *)
+(*   and sinceSync is frozen at 0 (it would no longer mean anything).      *)
+(*   k0 records the sum of the views at the cut, for CutBound (task A3).   *)
 (*                                                                         *)
 (* Not modelled: the root as a separate node (Sync reads the others'       *)
 (* committed directly, the freshest a real root could report), message     *)
@@ -43,9 +43,9 @@ VARIABLES
     known,       \* [Subs -> Nat]  view of the others' committed total
     sinceSync,   \* [Subs -> Nat]  admissions since the last sync
     cut,         \* BOOLEAN        the sync channel is cut
-    c0           \* Nat            committed total when the cut happened
+    k0           \* Nat            sum of the views (known) when the cut happened
 
-vars == <<spent, res, nres, known, sinceSync, cut, c0>>
+vars == <<spent, res, nres, known, sinceSync, cut, k0>>
 
 Reservation == [id : 0..MaxRes, w : 1..MaxW]
 
@@ -72,7 +72,7 @@ Init ==
     /\ known     = [i \in Subs |-> 0]
     /\ sinceSync = [i \in Subs |-> 0]
     /\ cut = FALSE
-    /\ c0  = 0
+    /\ k0  = 0
 
 Admit(i, w) ==
     /\ nres[i] < MaxRes
@@ -80,27 +80,28 @@ Admit(i, w) ==
     /\ Committed(i) + known[i] + w <= B
     /\ res'       = [res EXCEPT ![i] = @ \cup {[id |-> nres[i], w |-> w]}]
     /\ nres'      = [nres EXCEPT ![i] = @ + 1]
-    /\ sinceSync' = [sinceSync EXCEPT ![i] = @ + 1]
-    /\ UNCHANGED <<spent, known, cut, c0>>
+    /\ sinceSync' = IF cut THEN sinceSync ELSE [sinceSync EXCEPT ![i] = @ + 1]
+    /\ UNCHANGED <<spent, known, cut, k0>>
 
 \* The call of reservation x finishes at actual cost a (0 <= a <= x.w).
 Settle(i, x, a) ==
     /\ res'   = [res EXCEPT ![i] = @ \ {x}]
     /\ spent' = [spent EXCEPT ![i] = @ + a]
-    /\ UNCHANGED <<nres, known, sinceSync, cut, c0>>
+    /\ UNCHANGED <<nres, known, sinceSync, cut, k0>>
 
 \* i learns the others' current committed total (spec 01 R3.4: report, root sums, reply).
 Sync(i) ==
     /\ ~cut
     /\ known'     = [known EXCEPT ![i] = Others(i)]
     /\ sinceSync' = [sinceSync EXCEPT ![i] = 0]
-    /\ UNCHANGED <<spent, res, nres, cut, c0>>
+    /\ UNCHANGED <<spent, res, nres, cut, k0>>
 
 Cut ==
     /\ CutAllowed /\ ~cut
     /\ cut' = TRUE
-    /\ c0'  = Total
-    /\ UNCHANGED <<spent, res, nres, known, sinceSync>>
+    /\ k0'  = SumFun(known, Subs)
+    /\ sinceSync' = [i \in Subs |-> 0]
+    /\ UNCHANGED <<spent, res, nres, known>>
 
 Next ==
     \/ \E i \in Subs, w \in 1..MaxW : Admit(i, w)
@@ -118,7 +119,7 @@ TypeOK ==
     /\ known     \in [Subs -> Nat]
     /\ sinceSync \in [Subs -> 0..MaxRes]
     /\ cut \in BOOLEAN
-    /\ c0 \in Nat
+    /\ k0 \in Nat
 
 \* The hard bound, which Optimistic does not promise (expected to fail, even without a cut).
 GlobalBudgetSafety == SumFun(spent, Subs) <= B
@@ -126,4 +127,12 @@ GlobalBudgetSafety == SumFun(spent, Subs) <= B
 \* The committed total (spend plus open worst cases) exceeds B by at most Bound.
 \* Committed bounds spend: every open reservation settles at a <= w.
 OvershootAtMost == Total <= B + Bound
+
+\* Design section 1, corrected in task A3. After a cut each side admits on its frozen view, so
+\* what bounds the extra overshoot is the budget the sides believe is free at the cut, B - k0,
+\* where k0 is the sum of their views; not B minus the true committed total (the first version
+\* of this invariant used that and TLC rejected it). Bound covers an overshoot already present
+\* at the cut. Before a cut, CutBound is OvershootAtMost.
+FreeSeen == IF B > k0 THEN B - k0 ELSE 0
+CutBound == Total <= B + Bound + (IF cut THEN FreeSeen ELSE 0)
 =============================================================================

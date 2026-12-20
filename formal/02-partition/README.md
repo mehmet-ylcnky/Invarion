@@ -6,7 +6,7 @@ Spec 02 asks what happens while some sub-agents are cut off from the root. This 
 |---|---|---|---|
 | A1 | spec 01's `HierarchicalBudget.tla`, rerun unchanged | Hierarchical (and StaticQuota, its special case without transfers) | **done**: all four configurations give spec 01's results |
 | A2 | `OptimisticBudget.tla`, no cut | Optimistic | **done**: overshoot bound 2 holds; hard bound violated, as expected |
-| A3 | `OptimisticBudget.tla`, cut and bound search | Optimistic | not started |
+| A3 | `OptimisticBudget.tla`, cut and bound search | Optimistic | **done**: smallest bound 2 without a cut, 4 with one; corrected bound `CutBound` holds |
 | A4 | `SettlementOutbox.tla` | the settlement path of every strategy that settles at the root (Central) | not started |
 
 ## A1: why spec 01's model already covers partitions (R7.1)
@@ -127,3 +127,78 @@ Each sub-agent admitted exactly one call on a view that missed the other's last 
 
 What A2 establishes, within these bounds: with the channel up, Optimistic's committed total never exceeds `B + 2` = `B + (|Subs| − 1) · S · MaxW`. The bound is checked, not proved for larger models; task A3's search tests whether 2 is the smallest bound and what a cut does to it.
 
+## A3: Optimistic with a cut, and the overshoot bound (R7.2, R7.3)
+
+Same model and bounds as A2, with `CutAllowed = TRUE`. `Cut` may happen at any point of a behaviour, including at the start and after an overshoot, and disables `Sync` for good.
+
+**Three checks.**
+
+| Check | What it tests | Expected |
+|---|---|---|
+| `cut.cfg` | `OvershootAtMost` with `Bound = 2`, the bound that holds without a cut | violated: a cut lets the overshoot grow past the no-cut bound |
+| `find-bound.sh` | the smallest `k` with `OvershootAtMost` (committed total ≤ `B + k`), without and with a cut | no cut: `k = 2`. Cut: `k = 4 = B`, because each sub-agent alone can commit up to `B` (every admission keeps its own committed + view ≤ `B`), so the total cannot exceed 2B |
+| `cut-bound.cfg` | `CutBound`: after a cut, committed total ≤ `B + 2 + max(0, B − k0)`, where `k0` is the sum of the sub-agents' views at the cut | holds |
+
+### First run (before the correction)
+
+| Check | Result |
+|---|---|
+| `cut.cfg` | **violated, as expected.** Trace of 6 states: `s1` admits 1 and `s2` admits 2 on views of 0, then the cut, then `s1` admits 2 and `s2` admits 2 more on the same frozen views. Committed 7 = `B + 3`, above the no-cut bound of `B + 2` |
+| `find-bound.sh` | no cut: **smallest k = 2** (0 and 1 violated, 2 holds), confirming A2's bound is also the smallest. Cut: 0–3 violated, then **k = 4 timed out** at 120 s after 3.2 million distinct states, with 0.9 million still queued |
+| `cut-bound.cfg` (first version) | **violated.** The first version used `c0`, the true committed total at the cut, as the design's section 1 did. TLC's trace: `s1` and `s2` each admit 2 on views of 0, `s1`'s call settles, then the cut, with `c0 = 4 = B`. So the formula allowed no extra overshoot. Then `s1` admits 1 and `s2` admits 2, still on views of 0: committed 7 > `B + 2 + 0` |
+
+### What the `CutBound` counterexample corrects
+
+After a cut, each side admits on its **frozen view**, not on the true total. The extra overshoot is therefore bounded by the budget the sides **believe** is free, `B − k0`, where `k0` is the sum of their views at the cut. It is not bounded by `B − c0`. The two differ by how stale the views were at the moment of the cut. In the trace they were stale by everything (views 0, true total 4). The design's formula assumed views were current at the cut.
+
+Without a cut, each view misses at most the other's admissions since its last sync. So `c0 − k0` is at most `|Subs| · (|Subs| − 1) · S · MaxW` (4 here), and in the simulator it is the calls admitted in one sync interval. The corrected bound in the simulator's terms is therefore `B − C₀` plus the calls admitted in the last sync interval before the cut. For design E8 that adds a few calls (about $0.1) to bounds of $2.6 and $8, so the expected numbers do not change. The formula in the design is corrected after the rerun.
+
+### Changes for the rerun
+
+- **`OptimisticBudget.tla`:**
+  - `c0` is replaced by `k0` (the sum of the views at the cut), and `CutBound` uses `B − k0`.
+  - `sinceSync` is frozen at 0 once the channel is cut. After a cut it is no longer checked, so freezing it changes no behaviour, only the number of distinct states.
+- **`MCOptimisticBudget.tla`:** defines `MCSymmetry`. The two sub-agents are interchangeable, so TLC may treat states that only swap them as one. TLC accepts symmetry only over model values, so the cut configs set `Subs = {s1, s2}` (model values) instead of the strings in `MCSubs`. The no-cut configs keep the strings, so A2's runs stay as they were.
+- **Configs and script:**
+  - `cut.cfg` and `cut-bound.cfg` use the symmetry.
+  - `find-bound.sh` uses it for the cut runs and gives them 900 s and an 8 GB heap.
+- A2's results stay valid: the no-cut behaviours and invariants are unchanged.
+
+**Run** (the cut search may take several minutes for k = 4):
+
+```sh
+cd ~/multi-agent-iam/formal/02-partition
+timeout 120 java -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
+  -config cut.cfg -deadlock -workers auto -cleanup -metadir /tmp/tlc-02-cut \
+  MCOptimisticBudget.tla 2>&1 | tee cut.out
+
+timeout 900 java -Xmx8g -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
+  -config cut-bound.cfg -deadlock -workers auto -cleanup -metadir /tmp/tlc-02-cut-bound \
+  MCOptimisticBudget.tla 2>&1 | tee cut-bound.out
+
+sh find-bound.sh
+```
+
+### Results of the rerun (TLC2 2026.12.16, 14 workers)
+
+| Check | Distinct states | Depth | Time | Result |
+|---|---|---|---|---|
+| `cut.cfg` | 685 when it stopped | 8 | < 1 s | `OvershootAtMost` (`Bound = 2`) **violated, as expected**; trace of 6 states |
+| `cut-bound.cfg` | 303,838 (symmetry) | 26 | 3 s | `CutBound` **holds** |
+| `find-bound.sh`, no cut | 319,513 at k = 2 | 25 | 3 s | **smallest k = 2**: k = 0 and 1 violated, k = 2 holds |
+| `find-bound.sh`, cut | 303,838 at k = 4 (symmetry) | 26 | 4 s | **smallest k = 4 = B**: k = 0–3 violated, k = 4 holds |
+
+The `cut.cfg` trace:
+1. `s1` and `s2` each admit 2 on views of 0. That is allowed: each believes the other has committed nothing.
+2. The channel is cut, freezing both views at 0.
+3. `s1` admits 1 and `s2` admits 2 on the same frozen views. Committed 7 = `B + 3`, past the no-cut bound of `B + 2`.
+
+The symmetry reduction removed the timeout: the cut search at k = 4 needed 4 s instead of more than 120 s.
+
+### What A3 establishes, within these bounds
+
+- **Without a cut:** Optimistic's committed total exceeds `B` by at most 2 = `(|Subs| − 1) · S · MaxW`, and 2 is reached. The bound is tight.
+- **With a cut:** the overshoot can reach `B` (here 4), twice the no-cut bound, and no more. Each sub-agent alone stays within `B`, so with two sub-agents the total stays within 2B.
+- **The corrected bound holds:** after a cut, committed total ≤ `B + 2 + max(0, B − k0)`. What limits the extra overshoot is the budget the sides believe is free at the cut, through their views, not the budget that is truly free. Design section 1 and E8 are corrected accordingly (the numbers in E8 do not change).
+
+These are checks on two sub-agents with `B = 4`, not proofs for larger teams or budgets.
