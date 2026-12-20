@@ -130,6 +130,16 @@ fn run_case(sc: &Scenario, seeds: u64) -> Vec<Vec<RunResult>> {
     per_strategy
 }
 
+/// Every case, every strategy, every seed: `[case][strategy][seed]`.
+/// One thread per case; results are joined in case order, so output is deterministic.
+/// A safety assertion inside a run panics its thread and fails the whole run here.
+fn run_all(cases: &[Case], seeds: u64) -> Vec<Vec<Vec<RunResult>>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases.iter().map(|c| scope.spawn(move || run_case(&c.sc, seeds))).collect();
+        handles.into_iter().map(|h| h.join().expect("a simulation run failed; see the panic above")).collect()
+    })
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -140,12 +150,7 @@ fn main() -> ExitCode {
     };
     let started = Instant::now();
     let cases = cases();
-    // One thread per case; results are joined in case order, so output is deterministic.
-    // A safety assertion inside a run panics its thread and fails the whole run here.
-    let results: Vec<Vec<Vec<RunResult>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = cases.iter().map(|c| scope.spawn(move || run_case(&c.sc, args.seeds))).collect();
-        handles.into_iter().map(|h| h.join().expect("a simulation run failed; see the panic above")).collect()
-    });
+    let results = run_all(&cases, args.seeds);
     let elapsed = started.elapsed().as_secs_f64();
 
     if let Err(e) = fs::create_dir_all(&args.out) {
@@ -528,3 +533,58 @@ fn trace_json(cases: &[Case]) -> String {
     out.push_str("}}\n");
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fingerprint of spec 01's results.csv (30 seeds), committed next to Cargo.toml.
+    const FINGERPRINT: &str = "spec01.fingerprint";
+
+    /// FNV-1a, 64 bit: enough to detect any change in a fixed text; not for security.
+    fn fnv1a64(data: &[u8]) -> u64 {
+        data.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    fn fingerprint(csv: &str) -> String {
+        format!("rows {}\nfnv1a64 {:016x}\n", csv.lines().count() - 1, fnv1a64(csv.as_bytes()))
+    }
+
+    /// Spec 02 R1.2, R11.1: spec 01's output must not change. Runs spec 01's whole protocol
+    /// (30 seeds) and compares its results.csv text with the committed fingerprint, and with
+    /// the local results.csv when it is there (that file is not published).
+    ///
+    /// Slow in a debug build, so it is ignored by default. Run it in release:
+    ///   cargo test --release -p budget-sim spec01_results_are_unchanged -- --ignored
+    /// With UPDATE_SPEC01_FINGERPRINT=1 it writes the fingerprint instead, and only if the local
+    /// results.csv exists and matches, so the fingerprint is anchored to spec 01's published run.
+    #[test]
+    #[ignore = "runs spec 01's full protocol; run in release with --ignored"]
+    fn spec01_results_are_unchanged() {
+        let cases = cases();
+        let csv = csv(&cases, &run_all(&cases, 30));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let local = dir.join("../../docs/simulations/01-central-vs-local-baseline/results.csv");
+        let local = fs::read_to_string(&local).ok();
+        if let Some(local) = &local {
+            assert!(*local == csv, "results differ from the local spec 01 results.csv");
+        }
+        let path = dir.join(FINGERPRINT);
+        if std::env::var_os("UPDATE_SPEC01_FINGERPRINT").is_some() {
+            assert!(local.is_some(), "refusing to write the fingerprint without the local results.csv to check against");
+            fs::write(&path, fingerprint(&csv)).expect("cannot write the fingerprint");
+            return;
+        }
+        let expected = fs::read_to_string(&path).expect("no spec01.fingerprint; see this test's comment");
+        assert_eq!(fingerprint(&csv), expected, "spec 01's results changed");
+    }
+
+    #[test]
+    fn fingerprint_detects_a_one_byte_change() {
+        let a = "h\n1,2\n";
+        assert_eq!(fingerprint(a), fingerprint(a));
+        assert_ne!(fingerprint(a), fingerprint("h\n1,3\n"));
+        assert!(fingerprint(a).starts_with("rows 1\n"));
+    }
+}
+
