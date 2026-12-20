@@ -1,0 +1,140 @@
+// Records presentation.html frame by frame, in step with timeline.json.
+//
+// The page's clock is frozen (Playwright's clock API): the recorder advances it by exactly
+// one frame, performs any cue that is due, and captures a screenshot. Every frame is at its
+// exact place in the narration, however fast or slow the machine is, so sound and picture
+// cannot drift apart. Frames are piped to ffmpeg; writes screen.mp4 and console.log.
+//
+// Usage: node record.mjs PRESENTATION_HTML TIMELINE_JSON OUT_DIR   (VIDEO_FPS, default 25)
+//
+// ACTIONS lists, per slide, one action per [cue] in the transcript, in order. If the
+// transcript's cues change, change this list; the script stops on a count mismatch.
+
+import { chromium } from "playwright";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [, , html, timelinePath, outDir] = process.argv;
+if (!outDir) {
+  console.error("usage: node record.mjs PRESENTATION_HTML TIMELINE_JSON OUT_DIR");
+  process.exit(2);
+}
+const FPS = Number(process.env.VIDEO_FPS || 25);
+const FRAME_MS = 1000 / FPS;
+const timeline = JSON.parse(fs.readFileSync(timelinePath, "utf8"));
+
+// ---- actions: (segment ms) => [[offset ms, async page => {}], ...] ----
+// DOM events instead of Playwright clicks: Playwright's click waits for animation frames,
+// which never come while the page's clock is frozen.
+const now = f => () => [[0, f]];
+const noop = () => [];
+const right = now(p => p.evaluate(() => {
+  document.activeElement?.blur();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+}));
+const click = sel => now(p => p.$eval(sel, el => el.click()));
+const select = (sel, value) => now(p => p.$eval(sel, (el, v) => { el.value = v; el.dispatchEvent(new Event("change")); }, value));
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => Math.round(a + ((b - a) * i) / (n - 1)));
+const drag = (sel, values, maxMs) => ms => {
+  const step = Math.min(ms, maxMs) / values.length;
+  return values.map((v, i) => [i * step, p => p.$eval(sel, (el, v) => { el.value = v; el.dispatchEvent(new Event("input")); }, v)]);
+};
+// Spreads several actions evenly over the segment.
+const seq = (...fs) => ms => fs.flatMap((f, i) => f(ms / fs.length).map(([t, g]) => [(i * ms) / fs.length + t, g]));
+const times = (n, f) => Array.from({ length: n }, () => f);
+
+const next = click(".slide.active .nextpt");
+const strat = (id, s) => click(`#${id} button[data-v=${s}]`);
+const ACTIONS = {
+  1: [noop],
+  2: [right, drag("#outTok", [...ramp(1074, 100, 15), ...ramp(100, 2048, 25)], 9000)],
+  3: [right, click("#pPlay"), seq(click("#pMode button[data-v=shared]"), click("#pPlay"))],
+  4: [right, next, next, next, next],
+  5: [right, strat("arSel", "Central"), strat("arSel", "StaticQuota"), strat("arSel", "Hierarchical"), strat("arSel", "Optimistic"), strat("arSel", "all")],
+  6: [right, next, next],
+  7: [right, next, next, next],
+  8: [right, ...times(4, click("#tcNext"))],
+  9: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"),
+    seq(strat("rpStrat", "Optimistic"), click('#rpCase button[data-v="uniform L = 20 ms"]'))],
+  10: [right, drag("#tlT", ramp(0, 900, 91), 25000), click('#tlCase button[data-v="uniform L = 20 ms"]')],
+  11: [right, drag("#lat", [...ramp(20, 1, 10), ...ramp(1, 100, 40), ...ramp(100, 300, 40)], 20000)],
+  12: [right, strat("fsStrat", "StaticQuota"), strat("fsStrat", "Hierarchical")],
+  13: [right],
+  14: [right, select("#swSel", "1"), select("#swSel", "2"), select("#swSel", "6")],
+  15: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=strands]")],
+  16: [right, seq(
+    click('#toCase button[data-v="uniform L = 20 ms"]'),
+    click('#toCase button[data-v="s = 2.25"]'),
+    click('#toCase button[data-v="K = 30"]'),
+    click('#toCase button[data-v="M = 1"]'),
+    click('#toCase button[data-v="skewed L = 20 ms"]'),
+  )],
+  17: [right],
+};
+
+// Every cue in the transcript needs exactly one action.
+const cues = {};
+for (const seg of timeline) if (seg.cue !== null) cues[seg.slide] = (cues[seg.slide] ?? 0) + 1;
+const mismatch = Object.keys({ ...cues, ...ACTIONS })
+  .filter(s => (cues[s] ?? 0) !== (ACTIONS[s]?.length ?? 0))
+  .map(s => `slide ${s}: ${cues[s] ?? 0} cues in the transcript, ${ACTIONS[s]?.length ?? 0} actions`);
+if (mismatch.length) {
+  console.error("cues and actions do not match:\n" + mismatch.join("\n"));
+  process.exit(1);
+}
+
+// All actions on one virtual time line, in ms from the start of the narration.
+const events = timeline
+  .filter(seg => seg.cue !== null)
+  .flatMap(seg => ACTIONS[seg.slide][seg.cue_index](seg.duration * 1000 * 0.9)
+    .map(([t, f], k) => ({ t: seg.start * 1000 + t, f, label: k === 0 ? `slide ${seg.slide}: ${seg.cue}` : null })))
+  .sort((a, b) => a.t - b.t);
+const totalMs = timeline.reduce((m, s) => Math.max(m, (s.start + s.duration) * 1000), 0) + 800;
+const frames = Math.ceil(totalMs / FRAME_MS);
+
+fs.mkdirSync(outDir, { recursive: true });
+const browser = await chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1600, height: 900 }, deviceScaleFactor: 1 });
+const logs = [];
+page.on("console", m => logs.push(`${m.type()}: ${m.text()}`));
+page.on("pageerror", e => logs.push(`pageerror: ${e.message}`));
+await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+await page.goto(pathToFileURL(path.resolve(html)).href + "#1");
+await page.evaluate(() => document.fonts.ready);
+await page.clock.runFor(500);
+const cdp = await page.context().newCDPSession(page);
+
+const out = path.join(outDir, "screen.mp4");
+const ffmpeg = spawn("ffmpeg", ["-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", String(FPS), "-i", "-",
+  "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", out], { stdio: ["pipe", "inherit", "inherit"] });
+const ffmpegDone = once(ffmpeg, "close");
+
+let e = 0;
+const started = Date.now();
+for (let f = 0; f < frames; f++) {
+  const t = f * FRAME_MS;
+  while (e < events.length && events[e].t <= t) {
+    if (events[e].label) console.log(`${(t / 60000).toFixed(2)} min  ${events[e].label}`);
+    await events[e].f(page);
+    e++;
+  }
+  const shot = await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 92 });
+  if (!ffmpeg.stdin.write(Buffer.from(shot.data, "base64"))) await once(ffmpeg.stdin, "drain");
+  await page.clock.runFor(FRAME_MS);
+  if (f > 0 && f % (FPS * 60) === 0) {
+    const done = f / frames;
+    console.log(`  ${Math.round(done * 100)}% recorded, about ${Math.round(((Date.now() - started) / done - (Date.now() - started)) / 60000)} min left`);
+  }
+}
+ffmpeg.stdin.end();
+const [code] = await ffmpegDone;
+await browser.close();
+fs.writeFileSync(path.join(outDir, "console.log"), logs.join("\n") + "\n");
+if (code !== 0) {
+  console.error(`ffmpeg exited with ${code}`);
+  process.exit(1);
+}
+console.log(`recorded ${frames} frames (${(totalMs / 60000).toFixed(1)} min); ${logs.filter(l => /error/i.test(l)).length} browser error(s), see console.log`);

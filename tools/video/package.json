@@ -1,0 +1,9 @@
+{
+  "name": "invarion-video",
+  "private": true,
+  "description": "Records a simulation presentation as a narrated video",
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.49.1"
+  }
+}

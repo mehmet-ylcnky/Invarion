@@ -1,10 +1,10 @@
-# Invarion
+<p align="center"><img src="logo.png" alt="Invarion" width="420"></p>
 
-Shared limits for groups of AI agents.
+<h3 align="center">Many agents. One budget. It always holds.</h3>
+
+<div align="justify">
 
 A research project on enforcing hard global limits, such as a total budget, across many AI agents that act independently. It starts with one question: can an orchestrator and its sub-agents share an LLM budget in dollars so that it can never be exceeded, without sending every call through one central counter, and is that worth doing?
-
-Status: **planning**. The first simulation is specified and under review. No implementation yet.
 
 ## The problem
 
@@ -29,6 +29,7 @@ These are goals, not results. Each simulation report states what was actually sh
 
 - **Agentic AI users and developers:** a spending limit for a whole team of agents, in tokens or dollars, that an orchestrator can split among its sub-agents, that no agent or retry can exceed, and that recovers the share of an agent that crashes.
 - **AI service providers:** a tested, formally specified way to enforce customer token and cost limits across many agents, sessions and servers without overbilling, plus evidence of when a simple central counter is enough and when it isn't.
+- **Engineering managers and FinOps:** a cap on a team's AI spend that can be trusted, the measured cost of enforcing it (delay, unused budget), and a plain statement of the choice that remains: who may spend first when the budget runs low.
 - **Cloud platform engineers:** a governance layer that holds the cloud credentials, so that agents provisioning infrastructure can never collectively exceed a resource or cost budget, even during network failures or after agent crashes, with the guarantees and their assumptions written down.
 
 ## Approach
@@ -39,7 +40,6 @@ Each simulation follows the same steps:
 2. **Formal model** in TLA+, checked with TLC, including a negative control that must fail.
 3. **Deterministic Rust simulation** comparing four strategies: a central counter, static quotas, hierarchical delegation, and optimistic accounting.
 4. **AWS Emulator validation:** the ledger operations run against DynamoDB and Bedrock Runtime APIs on a local [AWS Emulator](https://github.com/aws/aws-emulator), with no AWS account and no cost. Real agent code drives the calls: [Strands Agents](https://strandsagents.com/) with a budget plugin that reserves before every model call and settles after it.
-5. **Report and a 10-slide presentation**, comparing actual with expected results.
 
 A central counter is a real contender, not a strawman. LLM calls take seconds and a ledger round trip takes milliseconds, so if the central counter wins, that is a valid result. The contribution then has to come from availability and delegation, not speed.
 
@@ -47,15 +47,21 @@ A central counter is a real contender, not a strawman. LLM calls take seconds an
 
 | # | Simulation | Question | Status |
 |---|---|---|---|
-| 01 | Central vs local baseline | With no failures, what do central and local enforcement cost and lose? | spec under review |
+| 01 | Central vs local baseline | With no failures, what do central and local enforcement cost and lose? | **done**: [report](docs/simulations/01-central-vs-local-baseline/report.md) |
 | 02 | Network partition | Who can still spend while cut off, and does anyone overspend? | planned |
 | 03 | Sub-agent crash and reclaim | Can a crashed agent's budget be reused safely, even if it was only slow? | planned |
 | 04 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
 | 05 | Uncertain outcome | What if a call times out after it actually succeeded? | planned |
 | 06 | Delegation depth | How do deeper trees and sibling transfers behave? | planned |
-| 07 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, and can spawning be budget-aware? | planned |
+| 07 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, can spawning be budget-aware, and what do batch fan-out bursts do? | planned |
+| 08 | Reservation estimation error | What does worst-case reservation cost, and what if the ledger's token bound or prices are wrong? | planned |
+| 09 | Budget windows and replenishment | Can the limit be enforced per hour, day or month, with reservations open across a window boundary? | planned |
 
-Results for each simulation will be published under `docs/simulations/<id>/` (report, CSV, summary, presentation).
+Candidates that were considered and placed elsewhere (fairness, bursts, ledger scaling, untrusted agents) are recorded in `docs/research/06-candidate-scenarios.md`.
+
+**Trust boundary.** The simulations and the Strands experiment assume cooperative agents: the budget plugin runs inside the agent, which holds its own credentials. A hard limit against an agent that ignores the plugin needs a gateway that holds the provider credentials. That is planned as separate security work, and no result here claims it until then.
+
+Results for each simulation are published under `docs/simulations/<id>/` as Markdown (report, summary, notes). The data (CSV, JSON) and the presentation are generated locally; each report's "Reproduce" section has the commands.
 
 Later: selected results will be checked against a real AI system (agents run through a Kiro subscription). That check gets its own plan once the way to connect to it is settled.
 
@@ -63,8 +69,8 @@ Later: selected results will be checked against a real AI system (agents run thr
 
 | Path | Contents |
 |---|---|
-| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes |
-| `docs/simulations/` | per-simulation reports, data and presentations (added as each one completes) |
+| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes, candidate scenarios |
+| `docs/simulations/` | per-simulation reports and summaries (added as each one completes); `assets/` holds D3.js v7.9.0 (ISC license) for the offline presentations |
 | `formal/` | TLA+ models; the existing `.cfg` files are kept as reference from an earlier exploration |
 | `crates/` | Rust code, added per simulation |
 
@@ -75,8 +81,8 @@ Specifications (requirements, design, tasks) are kept locally under `.kiro/` and
 | Tool | Version used |
 |---|---|
 | Rust | 1.99.1 |
-| OpenJDK + TLA+ tools (`tla2tools.jar`) | 21.0.13 + 1.8.0 |
-| AWS Emulator | 1.0.578 |
+| OpenJDK + TLA+ tools (`tla2tools.jar`) | 21.0.13 + TLC2 2026.12.16 (rev 7c00e6c), SANY2 2.2 |
+| AWS Emulator | 1.0.1302 |
 | Strands Agents, Rust (`strands`) | 0.1.0 (developer preview, pinned) |
 
 ## Principles
@@ -93,6 +99,7 @@ Specifications (requirements, design, tasks) are kept locally under `.kiro/` and
 - Bailis et al. 2014, *Coordination Avoidance in Database Systems*
 - Raghavan et al. 2007, *Cloud Control with Distributed Rate Limiting*
 - Lamport, *Specifying Systems* (TLA+)
+- Zhan et al. 2026, *Agensh: Scaling Organizational Intelligence to 1,024 Agents*, arXiv:2609.26781, [github.com/microsoft/Agensh](https://github.com/microsoft/Agensh): a self-organized harness for teams of coding agents, whose team token budget admits calls on consumed tokens only
 
 See `docs/research/01-literature-notes.md` for what has been read and what has not.
 
@@ -103,3 +110,5 @@ See `docs/research/01-literature-notes.md` for what has been read and what has n
 You may use, copy, modify and share this work for any noncommercial purpose, including personal study, research, teaching and use by noncommercial organizations. Commercial use is not permitted. For commercial licensing, contact the author.
 
 This is a source-available license, not an OSI-approved open-source license.
+
+</div>

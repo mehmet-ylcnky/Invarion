@@ -1,0 +1,1433 @@
+//! Spec 01: deterministic discrete-event simulation of an orchestrator and its
+//! sub-agents sharing one LLM budget, under four enforcement strategies
+//! (Central, StaticQuota, Hierarchical, Optimistic).
+//!
+//! Standard library only (R11.2). Money is integer micro-dollars (R2.1).
+//! Time is integer microseconds: the spec states latencies in ms, and µs lets
+//! the 1 ms local round trip split into two 0.5 ms hops.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+/// Simulated time in microseconds.
+pub type Micros = u64;
+/// Money in micro-dollars.
+pub type Money = i64;
+
+pub const MS: Micros = 1_000;
+/// Interval of the budget timeline in `RunResult::timeline`.
+pub const TIMELINE_STEP: Micros = 10_000 * MS;
+const ROOT: usize = 0;
+
+// ---------------------------------------------------------------------------
+// Scenario
+
+/// All parameters of one run (design 3.2). Prices are illustrative (R1.4).
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub name: &'static str,
+    pub sub_agents: usize,
+    pub workers_per_sub: usize,
+    /// Mean think time of the rank-1 sub-agent; rank r has `think_ms · r^skew` (R1.2).
+    pub think_ms: f64,
+    pub skew: f64,
+    /// Input tokens are uniform in this inclusive range (R1.3).
+    pub input_tokens: (u64, u64),
+    /// Output tokens are uniform in `min_output_tokens..=max_tokens` (R1.3).
+    pub min_output_tokens: u64,
+    pub max_tokens: u64,
+    /// µ$ per token: 3 $/M input, 15 $/M output (R1.4).
+    pub price_in: Money,
+    pub price_out: Money,
+    /// Call duration = base + per_output_token · output_tokens (R1.5).
+    pub call_base_ms: u64,
+    pub call_per_output_token_ms: u64,
+    pub retry_ms: u64,
+    /// Round trip between a worker and its own ledger (R3.5).
+    pub local_rtt_ms: u64,
+    /// One-way latency L between a sub-agent ledger and the root (R3.5).
+    pub root_one_way_ms: u64,
+    pub duration_ms: u64,
+    /// B = floor(D · num / den); default 2/3, i.e. D/B = 1.5 (R2.4, R6.4).
+    pub budget_fraction: (Money, Money),
+    /// Hierarchical: share of B the root keeps (R3.3).
+    pub root_reserve_pct: u64,
+    /// Hierarchical: a top-up is B / (topup_divisor · K) (R3.3).
+    pub topup_divisor: u64,
+    pub backoff_ms: u64,
+    /// Optimistic: sync period (R3.4).
+    pub sync_ms: u64,
+}
+
+impl Scenario {
+    fn base(name: &'static str, skew: f64) -> Self {
+        Self {
+            name,
+            sub_agents: 10,
+            workers_per_sub: 5,
+            think_ms: 10_000.0,
+            skew,
+            input_tokens: (1_000, 8_000),
+            min_output_tokens: 100,
+            max_tokens: 2_048,
+            price_in: 3,
+            price_out: 15,
+            call_base_ms: 400,
+            call_per_output_token_ms: 15,
+            retry_ms: 5_000,
+            local_rtt_ms: 1,
+            root_one_way_ms: 20,
+            duration_ms: 900_000,
+            budget_fraction: (2, 3),
+            root_reserve_pct: 50,
+            topup_divisor: 4,
+            backoff_ms: 30_000,
+            sync_ms: 1_000,
+        }
+    }
+
+    pub fn uniform() -> Self {
+        Self::base("uniform", 0.0)
+    }
+
+    pub fn skewed() -> Self {
+        Self::base("skewed", 1.5)
+    }
+
+    pub fn with_root_latency(mut self, one_way_ms: u64) -> Self {
+        self.root_one_way_ms = one_way_ms;
+        self
+    }
+
+    pub fn workers(&self) -> usize {
+        self.sub_agents * self.workers_per_sub
+    }
+
+    /// Largest possible worst case of one call.
+    pub fn max_worst_case(&self) -> Money {
+        self.input_tokens.1 as Money * self.price_in + self.max_tokens as Money * self.price_out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Random numbers (R1.9)
+
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// SplitMix64 PRNG.
+#[derive(Clone, Debug)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// The stream of one worker, derived from (run seed, worker id), so a
+    /// worker's draws do not depend on what any other worker does (R1.9).
+    pub fn for_worker(seed: u64, worker: usize) -> Self {
+        Self::new(mix(seed) ^ mix((worker as u64).wrapping_add(GOLDEN)))
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(GOLDEN);
+        mix(self.state)
+    }
+
+    /// Uniform in `lo..=hi`. Modulo bias is below 1e-15 for these ranges.
+    pub fn uniform_incl(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next_u64() % (hi - lo + 1)
+    }
+
+    /// Uniform in [0, 1).
+    pub fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+
+    pub fn exponential(&mut self, mean: f64) -> f64 {
+        -mean * (1.0 - self.unit()).ln()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workload (R1, R2)
+
+/// One logical LLM call of a worker. It keeps its tokens across denials and
+/// retries (R1.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Think time before the first attempt.
+    pub think: Micros,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// `input · p_in + max_tokens · p_out`, reserved before the call.
+    pub worst_case: Money,
+    /// `input · p_in + output · p_out`, settled after the call.
+    pub actual: Money,
+    pub duration: Micros,
+}
+
+/// Draws the next request of a worker of the sub-agent with demand `rank`
+/// (1 = highest demand). Draw order is fixed: think, input, output (R1.9).
+pub fn next_request(sc: &Scenario, rank: usize, rng: &mut SplitMix64) -> Request {
+    let mean_ms = sc.think_ms * (rank as f64).powf(sc.skew);
+    let think = (rng.exponential(mean_ms) * MS as f64).round() as Micros;
+    let input_tokens = rng.uniform_incl(sc.input_tokens.0, sc.input_tokens.1);
+    let output_tokens = rng.uniform_incl(sc.min_output_tokens, sc.max_tokens);
+    let input_cost = input_tokens as Money * sc.price_in;
+    Request {
+        think,
+        input_tokens,
+        output_tokens,
+        worst_case: input_cost + sc.max_tokens as Money * sc.price_out,
+        actual: input_cost + output_tokens as Money * sc.price_out,
+        duration: (sc.call_base_ms + sc.call_per_output_token_ms * output_tokens) * MS,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strategies, ledgers, results
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strategy {
+    /// No enforcement and no admission latency; only used to compute D (R2.4).
+    Unconstrained,
+    Central,
+    StaticQuota,
+    Hierarchical,
+    Optimistic,
+}
+
+impl Strategy {
+    /// The four strategies compared in the experiment.
+    pub const COMPARED: [Strategy; 4] = [
+        Strategy::Central,
+        Strategy::StaticQuota,
+        Strategy::Hierarchical,
+        Strategy::Optimistic,
+    ];
+}
+
+/// One enforcement point's balances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ledger {
+    pub avail: Money,
+    pub reserved: Money,
+    pub spent: Money,
+}
+
+/// The reference run of a seed: its spend D and the budget B derived from it (R2.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub spent: Money,
+    /// D_i per sub-agent, for the fairness metric (R5.10).
+    pub spent_per_sub: Vec<Money>,
+    /// `floor(D · 2 / 3)` by default; see `Scenario::budget_fraction`.
+    pub budget: Money,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunResult {
+    pub scenario: &'static str,
+    pub strategy: Strategy,
+    pub seed: u64,
+    pub budget: Money,
+    /// Σ a over settled calls.
+    pub spent: Money,
+    pub spent_per_sub: Vec<Money>,
+    pub admitted: u64,
+    /// Σ w over admitted calls.
+    pub worst_case_admitted: Money,
+    /// Σ a over admitted calls.
+    pub actual_admitted: Money,
+    /// Messages between sub-agent ledgers and the root, each direction counted once (R5.6).
+    pub root_messages: u64,
+    /// `max(0, Σ spent − B)` (R4.3). Always 0 for the hard strategies, which assert it.
+    pub overshoot: Money,
+    pub attempts: u64,
+    pub denials: u64,
+    pub false_denials: u64,
+    pub early_false_denials: u64,
+    /// Requests with at least one attempt.
+    pub requests: u64,
+    pub requests_false_denied: u64,
+    pub requests_early_false_denied: u64,
+    /// Σ admission round trip over admitted calls (R5.5).
+    pub admission_latency: Micros,
+    /// Σ call duration over admitted calls.
+    pub admitted_duration: Micros,
+    /// Realized peak slack: max over time of Σ (w − a) over open reservations (R5.9).
+    pub peak_slack: Money,
+    /// Longest starvation period per sub-agent, index 0 = rank 1 (R5.11).
+    pub starvation_max: Vec<Micros>,
+    /// Σ_i max(0, min(D_i, B/K) − x_i) (R5.10).
+    pub fairness_shortfall: Money,
+    /// Sub-agents whose shortfall exceeds one maximum worst case (R5.10).
+    pub unfair_sub_agents: u64,
+    /// Central: request and reply messages of denied attempts (R5.12).
+    pub denied_attempt_messages: u64,
+    /// First denial with B − committed < w; the run duration if none (R5.13).
+    pub exhaustion: Micros,
+    /// Longest false-starvation period per sub-agent, index 0 = rank 1 (R5.14).
+    pub false_starvation_max: Vec<Micros>,
+    /// Sub-agents whose shortfall exceeds 10% of their entitlement (R5.15).
+    pub unfair_sub_agents_relative: u64,
+    /// Jain's index over entitlement satisfaction (R5.16).
+    pub jain_index: f64,
+    /// Time of the last event.
+    /// (Σ spent, committed) every `TIMELINE_STEP`, from time 0 to the run's duration.
+    pub timeline: Vec<(Money, Money)>,
+    /// Entitlement min(D_i, B/K) per sub-agent (R5.10), index 0 = rank 1.
+    pub entitlement_per_sub: Vec<Money>,
+    /// Largest possible worst case of one call; the unit of the budget-scale metrics.
+    pub max_worst_case: Money,
+    pub end: Micros,
+}
+
+/// Event log of one run, for the presentation's replay. The metrics do not use it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    /// Every admitted call, in admission order.
+    pub calls: Vec<TraceCall>,
+    /// Every request that was denied at least once, from its first denial to its admission (or the run's end).
+    pub waits: Vec<TraceWait>,
+    /// Hierarchical: grants above 0 as they reach the sub-agent: (sub-agent, time, amount).
+    pub grants: Vec<(usize, Micros, Money)>,
+    /// `avail` of every ledger at time 0; index 0 is the root.
+    pub initial_avail: Vec<Money>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceCall {
+    pub worker: usize,
+    /// When the deciding ledger reserved `worst_case`.
+    pub admitted: Micros,
+    /// When the settlement reached that ledger.
+    pub settled: Micros,
+    pub worst_case: Money,
+    pub actual: Money,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceWait {
+    pub worker: usize,
+    pub start: Micros,
+    pub end: Micros,
+    pub denials: u32,
+    pub false_denials: u32,
+}
+
+/// Runs the unconstrained reference for `seed` and derives B (R2.4).
+pub fn reference(sc: &Scenario, seed: u64) -> Reference {
+    let r = Sim::new(sc, Strategy::Unconstrained, seed, 0).run();
+    Reference {
+        budget: r.spent * sc.budget_fraction.0 / sc.budget_fraction.1,
+        spent: r.spent,
+        spent_per_sub: r.spent_per_sub,
+    }
+}
+
+/// Runs one strategy on one seed with the budget of that seed's reference run.
+pub fn simulate(sc: &Scenario, strategy: Strategy, seed: u64, reference: &Reference) -> RunResult {
+    with_fairness(sc, reference, Sim::new(sc, strategy, seed, reference.budget).run())
+}
+
+/// `simulate`, plus the run's event log. Tracing does not change the run.
+pub fn simulate_traced(sc: &Scenario, strategy: Strategy, seed: u64, reference: &Reference) -> (RunResult, Trace) {
+    let mut sim = Sim::new(sc, strategy, seed, reference.budget);
+    sim.trace = Some(Trace { initial_avail: sim.ledgers.iter().map(|l| l.avail).collect(), ..Trace::default() });
+    while sim.step() {}
+    sim.finish();
+    let trace = sim.trace.take().unwrap_or_default();
+    (with_fairness(sc, reference, sim.out), trace)
+}
+
+fn with_fairness(sc: &Scenario, reference: &Reference, mut out: RunResult) -> RunResult {
+    let f = fairness(sc, reference, &out.spent_per_sub);
+    out.fairness_shortfall = f.shortfall;
+    out.unfair_sub_agents = f.unfair;
+    out.unfair_sub_agents_relative = f.unfair_relative;
+    out.jain_index = f.jain_index;
+    let guaranteed = reference.budget / sc.sub_agents as Money;
+    out.entitlement_per_sub = reference.spent_per_sub.iter().map(|d| (*d).min(guaranteed)).collect();
+    out
+}
+
+#[derive(Debug, PartialEq)]
+struct Fairness {
+    shortfall: Money,
+    unfair: u64,
+    unfair_relative: u64,
+    jain_index: f64,
+}
+
+/// R5.10, R5.15, R5.16 against the entitlement min(D_i, B/K). A shortfall up
+/// to one worst case is the last reservation that no longer fits, not unfair
+/// treatment; the relative count uses 10% of the entitlement instead.
+fn fairness(sc: &Scenario, reference: &Reference, spent_per_sub: &[Money]) -> Fairness {
+    let guaranteed = reference.budget / sc.sub_agents as Money;
+    let mut f = Fairness { shortfall: 0, unfair: 0, unfair_relative: 0, jain_index: 1.0 };
+    let (mut sum, mut sum_sq) = (0.0, 0.0);
+    for (d_i, x_i) in reference.spent_per_sub.iter().zip(spent_per_sub) {
+        let entitled = (*d_i).min(guaranteed);
+        let shortfall = (entitled - x_i).max(0);
+        f.shortfall += shortfall;
+        f.unfair += u64::from(shortfall > sc.max_worst_case());
+        f.unfair_relative += u64::from(shortfall * 10 > entitled);
+        let r = if entitled == 0 { 1.0 } else { (*x_i as f64 / entitled as f64).min(1.0) };
+        sum += r;
+        sum_sq += r * r;
+    }
+    if sum_sq > 0.0 {
+        f.jain_index = sum * sum / (spent_per_sub.len() as f64 * sum_sq);
+    }
+    f
+}
+
+impl RunResult {
+    /// The R5 metrics of this run, in report order. Money in $, time in s.
+    pub fn metrics(&self) -> Vec<(&'static str, f64)> {
+        fn ratio(a: f64, b: f64) -> f64 {
+            if b == 0.0 { 0.0 } else { a / b }
+        }
+        let usd = |m: Money| m as f64 / 1e6;
+        let secs = |t: Micros| t as f64 / 1e6;
+        let b = self.budget as f64;
+        let starved = |i: usize| self.starvation_max.get(i).map_or(0.0, |t| secs(*t));
+        let false_starved = |i: usize| self.false_starvation_max.get(i).map_or(0.0, |t| secs(*t));
+        vec![
+            ("overshoot_usd", usd(self.overshoot)),
+            ("utilization", ratio(self.spent.min(self.budget) as f64, b)),
+            ("false_denial_rate_attempts", ratio(self.false_denials as f64, self.attempts as f64)),
+            ("false_denial_rate_requests", ratio(self.requests_false_denied as f64, self.requests as f64)),
+            ("early_false_denial_rate_attempts", ratio(self.early_false_denials as f64, self.attempts as f64)),
+            (
+                "early_false_denial_rate_requests",
+                ratio(self.requests_early_false_denied as f64, self.requests as f64),
+            ),
+            ("governance_overhead", ratio(self.admission_latency as f64, self.admitted_duration as f64)),
+            ("messages_per_call", ratio(self.root_messages as f64, self.admitted as f64)),
+            ("budget_usd", usd(self.budget)),
+            (
+                "slack_ratio",
+                ratio((self.worst_case_admitted - self.actual_admitted) as f64, self.actual_admitted as f64),
+            ),
+            ("peak_slack_usd", usd(self.peak_slack)),
+            ("peak_slack_share", ratio(self.peak_slack as f64, b)),
+            ("fairness_shortfall_share", ratio(self.fairness_shortfall as f64, b)),
+            ("unfair_sub_agents", self.unfair_sub_agents as f64),
+            ("starvation_s_rank_first", starved(0)),
+            ("starvation_s_rank_last", starved(self.starvation_max.len().saturating_sub(1))),
+            ("starvation_s_max", self.starvation_max.iter().max().map_or(0.0, |t| secs(*t))),
+            (
+                "admission_messages_per_call",
+                ratio((self.root_messages - self.denied_attempt_messages) as f64, self.admitted as f64),
+            ),
+            ("exhaustion_s", secs(self.exhaustion)),
+            ("false_starvation_s_rank_first", false_starved(0)),
+            ("false_starvation_s_rank_last", false_starved(self.false_starvation_max.len().saturating_sub(1))),
+            ("false_starvation_s_max", self.false_starvation_max.iter().max().map_or(0.0, |t| secs(*t))),
+            ("unfair_sub_agents_relative", self.unfair_sub_agents_relative as f64),
+            ("jain_index", self.jain_index),
+            ("spent_usd", usd(self.spent)),
+            ("admitted", self.admitted as f64),
+            // Budget scale in units of the largest possible call, so results compare across budgets.
+            ("budget_max_calls", ratio(b, self.max_worst_case as f64)),
+            ("overshoot_max_calls", ratio(self.overshoot as f64, self.max_worst_case as f64)),
+        ]
+    }
+}
+
+/// Mean and half-width of a two-sided 95% Student's t interval (R5).
+/// Half-width is NaN for fewer than two values.
+pub fn mean_ci95(values: &[f64]) -> (f64, f64) {
+    let n = values.len();
+    if n == 0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let mean = values.iter().sum::<f64>() / n as f64;
+    if n == 1 {
+        return (mean, f64::NAN);
+    }
+    let var = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    (mean, t_975(n - 1) * (var / n as f64).sqrt())
+}
+
+/// 0.975 quantile of Student's t with `df` degrees of freedom.
+fn t_975(df: usize) -> f64 {
+    const T: [f64; 30] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+        2.052, 2.048, 2.045, 2.042,
+    ];
+    // shortcut: df > 30 uses the df = 30 value (slightly wide); add quantiles if runs use more than 31 seeds.
+    T[df.clamp(1, 30) - 1]
+}
+
+// ---------------------------------------------------------------------------
+// Event loop (design 3.1)
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    /// The worker sends its current request (after think time or a retry wait).
+    Issue { worker: usize },
+    /// The request reaches the ledger that decides on it.
+    Decide { worker: usize },
+    /// The admitted call returns at the worker.
+    CallEnd { worker: usize },
+    /// The settlement reaches the ledger that holds the reservation.
+    Settle { ledger: usize, sub: usize, worst_case: Money, actual: Money },
+    /// Hierarchical: a sub-agent's top-up request reaches the root.
+    TopUpAtRoot { sub: usize },
+    /// Hierarchical: the root's grant (possibly 0) reaches the sub-agent.
+    Grant { sub: usize, amount: Money },
+    /// Hierarchical: a sub-agent's 30 s back-off after a zero grant ends.
+    BackoffEnd { sub: usize },
+    /// Optimistic: every sub-agent sends its committed amount to the root.
+    SyncTick,
+    /// Optimistic: a sub-agent's report reaches the root.
+    SyncAtRoot { sub: usize, committed: Money },
+    /// Optimistic: the root's sum of the other sub-agents' reports reaches the sub-agent.
+    SyncReply { sub: usize, others: Money },
+}
+
+/// Heap entry; `seq` breaks ties so runs are deterministic.
+struct Scheduled {
+    at: Micros,
+    seq: u64,
+    event: Event,
+}
+
+impl PartialEq for Scheduled {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.seq) == (other.at, other.seq)
+    }
+}
+impl Eq for Scheduled {}
+impl PartialOrd for Scheduled {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Scheduled {
+    // Reversed, so the max-heap pops the earliest event first.
+    fn cmp(&self, other: &Self) -> Ordering {
+        (other.at, other.seq).cmp(&(self.at, self.seq))
+    }
+}
+
+struct Worker {
+    sub: usize,
+    rng: SplitMix64,
+    req: Request,
+    /// The current request has had at least one attempt (counts it once, R5.3).
+    attempted: bool,
+    false_denied: bool,
+    early_false_denied: bool,
+    /// Tracing: index of this worker's open call in `Trace::calls`.
+    open_call: Option<usize>,
+    /// Tracing: index of this worker's open wait in `Trace::waits`.
+    open_wait: Option<usize>,
+}
+
+struct Sim<'a> {
+    sc: &'a Scenario,
+    strategy: Strategy,
+    budget: Money,
+    now: Micros,
+    end: Micros,
+    seq: u64,
+    queue: BinaryHeap<Scheduled>,
+    workers: Vec<Worker>,
+    /// Index 0 is the root, 1..=K the sub-agents.
+    ledgers: Vec<Ledger>,
+    /// Hierarchical, per sub-agent: a top-up request is outstanding.
+    topup_pending: Vec<bool>,
+    /// Hierarchical, per sub-agent: backing off after a zero grant.
+    backing_off: Vec<bool>,
+    /// Hierarchical: granted by the root, not yet received (R4.2).
+    in_flight: Money,
+    /// Optimistic: the root's latest report from each sub-agent.
+    reported: Vec<Money>,
+    /// Optimistic: each sub-agent's view of the others' committed amount.
+    known_others: Vec<Money>,
+    /// Σ (w − a) over open reservations (R5.9).
+    open_slack: Money,
+    /// Next timeline sample time.
+    next_sample: Micros,
+    /// Per sub-agent: start of the current starvation period (R5.11).
+    starving_since: Vec<Option<Micros>>,
+    /// Per sub-agent: start of the current false-starvation period (R5.14).
+    false_starving_since: Vec<Option<Micros>>,
+    /// Requests admitted per worker, in order; lets tests check common random numbers.
+    #[cfg(test)]
+    admitted_log: Vec<Vec<Request>>,
+    /// Event log, recorded only by `simulate_traced`.
+    trace: Option<Trace>,
+    out: RunResult,
+}
+
+impl<'a> Sim<'a> {
+    fn new(sc: &'a Scenario, strategy: Strategy, seed: u64, budget: Money) -> Self {
+        let mut workers = Vec::with_capacity(sc.workers());
+        for sub in 0..sc.sub_agents {
+            for _ in 0..sc.workers_per_sub {
+                let mut rng = SplitMix64::for_worker(seed, workers.len());
+                let req = next_request(sc, sub + 1, &mut rng);
+                workers.push(Worker {
+                    sub,
+                    rng,
+                    req,
+                    attempted: false,
+                    false_denied: false,
+                    early_false_denied: false,
+                    open_call: None,
+                    open_wait: None,
+                });
+            }
+        }
+        let mut sim = Self {
+            sc,
+            strategy,
+            budget,
+            now: 0,
+            end: sc.duration_ms * MS,
+            seq: 0,
+            queue: BinaryHeap::new(),
+            workers,
+            ledgers: initial_ledgers(sc, strategy, budget),
+            topup_pending: vec![false; sc.sub_agents],
+            backing_off: vec![false; sc.sub_agents],
+            in_flight: 0,
+            reported: vec![0; sc.sub_agents],
+            known_others: vec![0; sc.sub_agents],
+            open_slack: 0,
+            next_sample: 0,
+            starving_since: vec![None; sc.sub_agents],
+            false_starving_since: vec![None; sc.sub_agents],
+            #[cfg(test)]
+            admitted_log: vec![Vec::new(); sc.workers()],
+            trace: None,
+            out: RunResult {
+                scenario: sc.name,
+                strategy,
+                seed,
+                budget,
+                spent: 0,
+                spent_per_sub: vec![0; sc.sub_agents],
+                admitted: 0,
+                worst_case_admitted: 0,
+                actual_admitted: 0,
+                root_messages: 0,
+                overshoot: 0,
+                attempts: 0,
+                denials: 0,
+                false_denials: 0,
+                early_false_denials: 0,
+                requests: 0,
+                requests_false_denied: 0,
+                requests_early_false_denied: 0,
+                admission_latency: 0,
+                admitted_duration: 0,
+                peak_slack: 0,
+                starvation_max: vec![0; sc.sub_agents],
+                fairness_shortfall: 0,
+                unfair_sub_agents: 0,
+                denied_attempt_messages: 0,
+                exhaustion: Micros::MAX,
+                false_starvation_max: vec![0; sc.sub_agents],
+                unfair_sub_agents_relative: 0,
+                jain_index: 1.0,
+                timeline: Vec::new(),
+                entitlement_per_sub: Vec::new(),
+                max_worst_case: sc.max_worst_case(),
+                end: 0,
+            },
+        };
+        let thinks: Vec<Micros> = sim.workers.iter().map(|w| w.req.think).collect();
+        for (worker, think) in thinks.into_iter().enumerate() {
+            sim.schedule(think, Event::Issue { worker });
+        }
+        if strategy == Strategy::Optimistic {
+            sim.schedule(sc.sync_ms * MS, Event::SyncTick);
+        }
+        sim
+    }
+
+    fn schedule(&mut self, after: Micros, event: Event) {
+        self.seq += 1;
+        self.queue.push(Scheduled { at: self.now + after, seq: self.seq, event });
+    }
+
+    fn run(mut self) -> RunResult {
+        while self.step() {}
+        self.finish();
+        self.out
+    }
+
+    fn is_hard(&self) -> bool {
+        matches!(
+            self.strategy,
+            Strategy::Central | Strategy::StaticQuota | Strategy::Hierarchical
+        )
+    }
+
+    /// Handles the next event; false when none is left.
+    fn step(&mut self) -> bool {
+        let Some(next) = self.queue.pop() else {
+            return false;
+        };
+        // The state before this event is the state at every sample time up to it.
+        self.sample_until(next.at);
+        self.now = next.at;
+        self.handle(next.event);
+        if self.is_hard() {
+            self.check_safety();
+        }
+        true
+    }
+
+    /// Records (spent, committed) at every timeline sample time ≤ `t` and ≤ the run's end.
+    fn sample_until(&mut self, t: Micros) {
+        while self.next_sample <= t.min(self.end) {
+            let committed = self.ledgers.iter().map(|l| l.reserved + l.spent).sum();
+            self.out.timeline.push((self.out.spent, committed));
+            self.next_sample += TIMELINE_STEP;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.sample_until(self.end);
+        if self.is_hard() {
+            self.check_conservation();
+        }
+        if self.strategy != Strategy::Unconstrained {
+            self.out.overshoot = (self.out.spent - self.budget).max(0);
+        }
+        // Starvation periods still open run to the end of the run (R5.11).
+        for (sub, since) in self.starving_since.iter().enumerate() {
+            if let Some(since) = since {
+                let longest = &mut self.out.starvation_max[sub];
+                *longest = (*longest).max(self.end.saturating_sub(*since));
+            }
+        }
+        for sub in 0..self.sc.sub_agents {
+            self.end_false_starvation(sub, self.end);
+        }
+        // Waits still open run to the end of the run, like starvation periods.
+        if let Some(t) = &mut self.trace {
+            for w in &mut self.workers {
+                if let Some(i) = w.open_wait.take() {
+                    t.waits[i].end = self.end.max(t.waits[i].start);
+                }
+            }
+        }
+        self.out.exhaustion = self.out.exhaustion.min(self.end);
+        self.out.end = self.now;
+    }
+
+    /// R4.1, checked after every event with `assert!`, so it is active in
+    /// release builds: a violation fails the run instead of being averaged away.
+    fn check_safety(&self) {
+        let committed: Money = self.ledgers.iter().map(|l| l.reserved + l.spent).sum();
+        assert!(
+            committed <= self.budget,
+            "R4.1 violated: committed {committed} > B {} at t = {} µs ({:?}, {}, seed {})",
+            self.budget, self.now, self.strategy, self.sc.name, self.out.seed
+        );
+        for (i, l) in self.ledgers.iter().enumerate() {
+            assert!(
+                l.avail >= 0,
+                "R4.1 violated: ledger {i} avail {} < 0 at t = {} µs ({:?}, {}, seed {})",
+                l.avail, self.now, self.strategy, self.sc.name, self.out.seed
+            );
+        }
+    }
+
+    /// R4.2, checked at the end of the run.
+    fn check_conservation(&self) {
+        let held: Money = self.ledgers.iter().map(|l| l.avail + l.reserved + l.spent).sum();
+        assert_eq!(
+            held + self.in_flight,
+            self.budget,
+            "R4.2 violated: Σ avail + Σ reserved + Σ spent + in flight != B ({:?}, {}, seed {})",
+            self.strategy, self.sc.name, self.out.seed
+        );
+    }
+
+    /// The ledger that admits and settles a sub-agent's calls.
+    fn deciding_ledger(&self, sub: usize) -> usize {
+        match self.strategy {
+            Strategy::Central => ROOT,
+            _ => sub + 1,
+        }
+    }
+
+    /// One-way latency from a worker to its deciding ledger.
+    fn one_way(&self) -> Micros {
+        let local = self.sc.local_rtt_ms * MS / 2;
+        match self.strategy {
+            Strategy::Unconstrained => 0,
+            Strategy::Central => local + self.sc.root_one_way_ms * MS,
+            _ => local,
+        }
+    }
+
+    fn admits(&self, ledger: usize, sub: usize, worst_case: Money) -> bool {
+        let l = &self.ledgers[ledger];
+        match self.strategy {
+            Strategy::Unconstrained => true,
+            // R3.1–R3.3: the deciding ledger (root for Central) must hold w.
+            Strategy::Central | Strategy::StaticQuota | Strategy::Hierarchical => l.avail >= worst_case,
+            // R3.4: no hard bound; the view of the others may be stale.
+            Strategy::Optimistic => {
+                self.known_others[sub] + l.reserved + l.spent + worst_case <= self.budget
+            }
+        }
+    }
+
+    fn root_one_way(&self) -> Micros {
+        self.sc.root_one_way_ms * MS
+    }
+
+    /// R5.3, R5.4: a denial is false if, globally, `B − committed ≥ w`, and
+    /// early if also `B − committed ≥ 0.1 · B`. Counted per attempt and per request.
+    fn record_if_false_denial(&mut self, worker: usize, worst_case: Money) -> bool {
+        let committed: Money = self.ledgers.iter().map(|l| l.reserved + l.spent).sum();
+        let free = self.budget - committed;
+        if free < worst_case {
+            return false;
+        }
+        let early = free * 10 >= self.budget;
+        self.out.false_denials += 1;
+        if early {
+            self.out.early_false_denials += 1;
+        }
+        let w = &mut self.workers[worker];
+        if !w.false_denied {
+            w.false_denied = true;
+            self.out.requests_false_denied += 1;
+        }
+        if early && !w.early_false_denied {
+            w.early_false_denied = true;
+            self.out.requests_early_false_denied += 1;
+        }
+        true
+    }
+
+    /// Ends a false-starvation period of `sub` at `now`, if one is open (R5.14).
+    fn end_false_starvation(&mut self, sub: usize, now: Micros) {
+        if let Some(since) = self.false_starving_since[sub].take() {
+            let longest = &mut self.out.false_starvation_max[sub];
+            *longest = (*longest).max(now.saturating_sub(since));
+        }
+    }
+
+    /// Hierarchical (R3.3): ask the root for a top-up when below two maximum
+    /// worst cases, unless a request is outstanding or the sub-agent backs off.
+    fn maybe_request_topup(&mut self, sub: usize) {
+        if self.strategy != Strategy::Hierarchical
+            || self.now >= self.end
+            || self.topup_pending[sub]
+            || self.backing_off[sub]
+            || self.ledgers[sub + 1].avail >= 2 * self.sc.max_worst_case()
+        {
+            return;
+        }
+        self.topup_pending[sub] = true;
+        self.out.root_messages += 1;
+        let l = self.root_one_way();
+        self.schedule(l, Event::TopUpAtRoot { sub });
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Issue { worker } => {
+                // No new attempts after the run's duration; open calls still finish.
+                if self.now >= self.end {
+                    return;
+                }
+                let one_way = self.one_way();
+                self.schedule(one_way, Event::Decide { worker });
+            }
+            Event::Decide { worker } => {
+                let (sub, req) = (self.workers[worker].sub, self.workers[worker].req);
+                let ledger = self.deciding_ledger(sub);
+                let back = self.one_way();
+                let now = self.now;
+                if self.strategy == Strategy::Central {
+                    self.out.root_messages += 2; // admission request and reply
+                }
+                self.out.attempts += 1;
+                if !self.workers[worker].attempted {
+                    self.workers[worker].attempted = true;
+                    self.out.requests += 1;
+                }
+                if self.admits(ledger, sub, req.worst_case) {
+                    let l = &mut self.ledgers[ledger];
+                    l.avail -= req.worst_case;
+                    l.reserved += req.worst_case;
+                    self.out.admitted += 1;
+                    self.out.worst_case_admitted += req.worst_case;
+                    self.out.actual_admitted += req.actual;
+                    self.out.admission_latency += 2 * back;
+                    self.out.admitted_duration += req.duration;
+                    // The simulator knows a at admission; a real ledger does not (R5.9).
+                    self.open_slack += req.worst_case - req.actual;
+                    self.out.peak_slack = self.out.peak_slack.max(self.open_slack);
+                    #[cfg(test)]
+                    self.admitted_log[worker].push(req);
+                    if let Some(t) = &mut self.trace {
+                        let w = &mut self.workers[worker];
+                        if let Some(i) = w.open_wait.take() {
+                            t.waits[i].end = now;
+                        }
+                        w.open_call = Some(t.calls.len());
+                        t.calls.push(TraceCall {
+                            worker,
+                            admitted: now,
+                            settled: 0,
+                            worst_case: req.worst_case,
+                            actual: req.actual,
+                        });
+                    }
+                    if let Some(since) = self.starving_since[sub].take() {
+                        let longest = &mut self.out.starvation_max[sub];
+                        *longest = (*longest).max(now - since);
+                    }
+                    self.end_false_starvation(sub, now);
+                    self.schedule(back + req.duration, Event::CallEnd { worker });
+                } else {
+                    self.out.denials += 1;
+                    if self.strategy == Strategy::Central {
+                        self.out.denied_attempt_messages += 2;
+                    }
+                    let is_false = self.record_if_false_denial(worker, req.worst_case);
+                    if let Some(t) = &mut self.trace {
+                        let w = &mut self.workers[worker];
+                        let i = *w.open_wait.get_or_insert_with(|| {
+                            t.waits.push(TraceWait { worker, start: now, end: now, denials: 0, false_denials: 0 });
+                            t.waits.len() - 1
+                        });
+                        t.waits[i].denials += 1;
+                        t.waits[i].false_denials += u32::from(is_false);
+                    }
+                    if is_false {
+                        if self.false_starving_since[sub].is_none() {
+                            self.false_starving_since[sub] = Some(now);
+                        }
+                    } else {
+                        self.end_false_starvation(sub, now);
+                        self.out.exhaustion = self.out.exhaustion.min(now);
+                    }
+                    if self.starving_since[sub].is_none() {
+                        self.starving_since[sub] = Some(now);
+                    }
+                    let wait = back + self.sc.retry_ms * MS;
+                    self.schedule(wait, Event::Issue { worker });
+                }
+                self.maybe_request_topup(sub);
+            }
+            Event::CallEnd { worker } => {
+                let w = &mut self.workers[worker];
+                let (sub, done) = (w.sub, w.req);
+                w.req = next_request(self.sc, sub + 1, &mut w.rng);
+                w.attempted = false;
+                w.false_denied = false;
+                w.early_false_denied = false;
+                let think = w.req.think;
+                let ledger = self.deciding_ledger(sub);
+                let one_way = self.one_way();
+                if self.strategy == Strategy::Central {
+                    self.out.root_messages += 1; // settlement
+                }
+                self.schedule(
+                    one_way,
+                    Event::Settle { ledger, sub, worst_case: done.worst_case, actual: done.actual },
+                );
+                if let Some(t) = &mut self.trace
+                    && let Some(i) = self.workers[worker].open_call.take()
+                {
+                    t.calls[i].settled = self.now + one_way;
+                }
+                self.schedule(think, Event::Issue { worker });
+            }
+            Event::Settle { ledger, sub, worst_case, actual } => {
+                let l = &mut self.ledgers[ledger];
+                l.reserved -= worst_case;
+                l.spent += actual;
+                l.avail += worst_case - actual;
+                self.open_slack -= worst_case - actual;
+                self.out.spent += actual;
+                self.out.spent_per_sub[sub] += actual;
+            }
+            Event::TopUpAtRoot { sub } => {
+                let size = self.budget / (self.sc.topup_divisor as Money * self.sc.sub_agents as Money);
+                let amount = size.min(self.ledgers[ROOT].avail);
+                self.ledgers[ROOT].avail -= amount;
+                self.in_flight += amount;
+                self.out.root_messages += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::Grant { sub, amount });
+            }
+            Event::Grant { sub, amount } => {
+                self.in_flight -= amount;
+                self.topup_pending[sub] = false;
+                if amount > 0 {
+                    self.ledgers[sub + 1].avail += amount;
+                    if let Some(t) = &mut self.trace {
+                        t.grants.push((sub, self.now, amount));
+                    }
+                    self.maybe_request_topup(sub);
+                } else if self.now < self.end {
+                    self.backing_off[sub] = true;
+                    let backoff = self.sc.backoff_ms * MS;
+                    self.schedule(backoff, Event::BackoffEnd { sub });
+                }
+            }
+            Event::BackoffEnd { sub } => {
+                self.backing_off[sub] = false;
+                self.maybe_request_topup(sub);
+            }
+            Event::SyncTick => {
+                if self.now >= self.end {
+                    return;
+                }
+                let l = self.root_one_way();
+                for sub in 0..self.sc.sub_agents {
+                    let own = &self.ledgers[sub + 1];
+                    let committed = own.reserved + own.spent;
+                    self.out.root_messages += 1;
+                    self.schedule(l, Event::SyncAtRoot { sub, committed });
+                }
+                self.schedule(self.sc.sync_ms * MS, Event::SyncTick);
+            }
+            Event::SyncAtRoot { sub, committed } => {
+                self.reported[sub] = committed;
+                let others = self.reported.iter().sum::<Money>() - committed;
+                self.out.root_messages += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::SyncReply { sub, others });
+            }
+            Event::SyncReply { sub, others } => {
+                self.known_others[sub] = others;
+            }
+        }
+    }
+}
+
+fn initial_ledgers(sc: &Scenario, strategy: Strategy, budget: Money) -> Vec<Ledger> {
+    let k = sc.sub_agents as Money;
+    let mut ledgers = vec![Ledger::default(); sc.sub_agents + 1];
+    // Per sub-agent share; the root keeps the rest, so the total is exactly B.
+    let share = match strategy {
+        Strategy::Unconstrained | Strategy::Optimistic => return ledgers,
+        Strategy::Central => 0,
+        Strategy::StaticQuota => budget / k,
+        Strategy::Hierarchical => (budget - budget * sc.root_reserve_pct as Money / 100) / k,
+    };
+    for l in &mut ledgers[1..] {
+        l.avail = share;
+    }
+    ledgers[ROOT].avail = budget - share * k;
+    ledgers
+}
+
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_follows_the_workload_formulas() {
+        let sc = Scenario::uniform();
+        let mut rng = SplitMix64::for_worker(7, 3);
+        for _ in 0..1_000 {
+            let r = next_request(&sc, 1, &mut rng);
+            assert!((1_000..=8_000).contains(&r.input_tokens));
+            assert!((100..=2_048).contains(&r.output_tokens));
+            assert_eq!(r.worst_case, r.input_tokens as Money * 3 + 2_048 * 15);
+            assert_eq!(r.actual, r.input_tokens as Money * 3 + r.output_tokens as Money * 15);
+            assert!(r.actual <= r.worst_case);
+            assert_eq!(r.duration, (400 + 15 * r.output_tokens) * MS);
+        }
+    }
+
+    #[test]
+    fn reference_is_deterministic_and_sets_b() {
+        let sc = Scenario::uniform();
+        let a = reference(&sc, 1);
+        assert_eq!(a, reference(&sc, 1));
+        assert!(a.spent > 0);
+        assert_eq!(a.budget, a.spent * 2 / 3);
+        assert_eq!(a.spent, a.spent_per_sub.iter().sum::<Money>());
+        assert_ne!(a.spent, reference(&sc, 2).spent);
+    }
+
+    #[test]
+    fn every_strategy_runs_and_hard_strategies_stay_within_b() {
+        for sc in [Scenario::uniform(), Scenario::skewed()] {
+            let r = reference(&sc, 1);
+            for s in Strategy::COMPARED {
+                let out = simulate(&sc, s, 1, &r);
+                assert!(out.admitted > 0, "{s:?}");
+                assert_eq!(out.spent, out.spent_per_sub.iter().sum::<Money>());
+                match s {
+                    Strategy::Optimistic => assert!(out.root_messages > 0),
+                    Strategy::StaticQuota => assert_eq!(out.root_messages, 0),
+                    _ => {}
+                }
+                if s != Strategy::Optimistic {
+                    assert!(out.spent <= out.budget, "{s:?} on {}", sc.name);
+                    assert_eq!(out.overshoot, 0);
+                }
+                if s == Strategy::Central {
+                    // Demand is about 1.5 · B, so Central should use nearly all of B.
+                    assert!(out.spent * 100 >= out.budget * 95, "{} of {}", out.spent, out.budget);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ci95_matches_a_hand_computed_interval() {
+        // mean 3, s = sqrt(2.5), se = sqrt(0.5), t(4) = 2.776
+        let (mean, half) = mean_ci95(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!((mean - 3.0).abs() < 1e-12);
+        assert!((half - 2.776 * 0.5f64.sqrt()).abs() < 1e-9);
+        assert!(mean_ci95(&[4.0]).1.is_nan());
+    }
+
+    #[test]
+    fn metrics_are_consistent_on_a_real_run() {
+        let sc = Scenario::skewed();
+        let r = reference(&sc, 3);
+        for s in Strategy::COMPARED {
+            let out = simulate(&sc, s, 3, &r);
+            assert!(out.false_denials <= out.denials && out.early_false_denials <= out.false_denials);
+            assert!(out.requests_false_denied <= out.requests && out.requests <= out.attempts);
+            assert_eq!(out.attempts, out.admitted + out.denials);
+            assert!(out.actual_admitted <= out.worst_case_admitted);
+            let m: std::collections::HashMap<_, _> = out.metrics().into_iter().collect();
+            assert!((0.0..=1.0).contains(&m["utilization"]));
+            if s == Strategy::Central {
+                // Central's avail is B − committed, so it cannot deny falsely (E1).
+                assert_eq!(out.false_denials, 0);
+            }
+        }
+    }
+    // The checks must fire on a broken state, not only pass on good runs.
+    #[test]
+    #[should_panic(expected = "R4.1 violated: committed")]
+    fn safety_check_fires_when_committed_exceeds_b() {
+        let sc = Scenario::uniform();
+        let mut sim = Sim::new(&sc, Strategy::Central, 1, 1_000);
+        sim.ledgers[ROOT].spent = 1_001;
+        sim.check_safety();
+    }
+
+    #[test]
+    #[should_panic(expected = "R4.1 violated: ledger 3 avail")]
+    fn safety_check_fires_on_negative_avail() {
+        let sc = Scenario::uniform();
+        let mut sim = Sim::new(&sc, Strategy::StaticQuota, 1, 1_000);
+        sim.ledgers[3].avail = -1;
+        sim.check_safety();
+    }
+
+    #[test]
+    #[should_panic(expected = "R4.2 violated")]
+    fn conservation_check_fires_when_money_is_lost() {
+        let sc = Scenario::uniform();
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 1_000);
+        sim.ledgers[ROOT].avail -= 1;
+        sim.check_conservation();
+    }
+
+    // ---- B6 --------------------------------------------------------------
+
+    fn two_subs() -> Scenario {
+        let mut sc = Scenario::uniform();
+        sc.sub_agents = 2;
+        sc.workers_per_sub = 1;
+        sc
+    }
+
+    fn req(worst_case: Money, actual: Money) -> Request {
+        Request {
+            think: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            worst_case,
+            actual,
+            duration: 1_000 * MS,
+        }
+    }
+
+    /// R1.7
+    #[test]
+    fn same_scenario_strategy_and_seed_give_identical_results() {
+        for sc in [Scenario::uniform(), Scenario::skewed()] {
+            let r = reference(&sc, 5);
+            for s in Strategy::COMPARED {
+                assert_eq!(simulate(&sc, s, 5, &r), simulate(&sc, s, 5, &r), "{s:?}");
+            }
+        }
+    }
+
+    /// R1.9, R1.6: each worker's admitted requests under any strategy are a
+    /// prefix of its requests in the reference run, so the n-th request is the
+    /// same everywhere and a retry never becomes a new request.
+    #[test]
+    fn workers_see_the_same_requests_under_every_strategy() {
+        let sc = Scenario::skewed();
+        let seed = 4;
+        let budget = reference(&sc, seed).budget;
+        let log = |s: Strategy| {
+            let mut sim = Sim::new(&sc, s, seed, budget);
+            while sim.step() {}
+            sim.admitted_log
+        };
+        let base = log(Strategy::Unconstrained);
+        let mut fewer = false;
+        for s in Strategy::COMPARED {
+            for (w, (got, all)) in log(s).iter().zip(&base).enumerate() {
+                let n = got.len().min(all.len());
+                assert_eq!(got[..n], all[..n], "{s:?}, worker {w}");
+                fewer |= got.len() < all.len();
+            }
+        }
+        assert!(fewer, "no strategy denied anything; the test would prove nothing");
+    }
+
+    /// R4.1, R4.2 over all scenarios of the protocol, 10 seeds each.
+    #[test]
+    fn hard_strategies_never_violate_safety_or_conservation() {
+        let skewed = Scenario::skewed();
+        let scenarios = [
+            Scenario::uniform(),
+            skewed.clone(),
+            skewed.clone().with_root_latency(1),
+            skewed.clone().with_root_latency(100),
+            skewed.with_root_latency(300),
+        ];
+        for sc in &scenarios {
+            for seed in 0..10 {
+                let r = reference(sc, seed);
+                for s in [Strategy::Central, Strategy::StaticQuota, Strategy::Hierarchical] {
+                    // simulate asserts R4.1 after every event and R4.2 at the end.
+                    let out = simulate(sc, s, seed, &r);
+                    assert_eq!(out.overshoot, 0);
+                    assert!(out.spent <= out.budget);
+                }
+            }
+        }
+    }
+
+    /// Single worker, single call: exact reserve, settle and refund amounts.
+    #[test]
+    fn single_call_accounting_is_exact() {
+        let mut sc = Scenario::uniform();
+        sc.sub_agents = 1;
+        sc.workers_per_sub = 1;
+        let b = 1_000_000;
+        let mut sim = Sim::new(&sc, Strategy::Central, 1, b);
+        let r = sim.workers[0].req;
+        sim.end = r.think + 1; // only the first request may start
+        while sim.out.admitted == 0 {
+            assert!(sim.step());
+        }
+        // Reserved at the root, decided after 0.5 ms local + 20 ms to the root.
+        assert_eq!(sim.now, r.think + 20_500);
+        assert_eq!(sim.ledgers[ROOT], Ledger { avail: b - r.worst_case, reserved: r.worst_case, spent: 0 });
+        while sim.step() {}
+        sim.finish();
+        assert_eq!(sim.ledgers[ROOT], Ledger { avail: b - r.actual, reserved: 0, spent: r.actual });
+        let out = &sim.out;
+        assert_eq!((out.admitted, out.spent, out.actual_admitted), (1, r.actual, r.actual));
+        assert_eq!(out.peak_slack, r.worst_case - r.actual);
+        assert_eq!(out.root_messages, 3); // request, reply, settlement
+        assert_eq!(out.admission_latency, 41_000);
+        let m: std::collections::HashMap<_, _> = out.metrics().into_iter().collect();
+        let slack = (r.worst_case - r.actual) as f64 / r.actual as f64;
+        assert!((m["slack_ratio"] - slack).abs() < 1e-12);
+        assert!((m["governance_overhead"] - 41_000.0 / r.duration as f64).abs() < 1e-12);
+        assert_eq!(m["admission_messages_per_call"], 3.0);
+        assert_eq!(m["exhaustion_s"], sim.end as f64 / 1e6); // never exhausted
+    }
+
+    /// R5.12: denied Central attempts cost messages that the admission-only count leaves out.
+    #[test]
+    fn central_denied_attempts_are_counted_separately() {
+        let sc = two_subs();
+        let mut sim = Sim::new(&sc, Strategy::Central, 1, 50_000);
+        sim.workers[0].req = req(60_000, 40_000);
+        sim.handle(Event::Decide { worker: 0 }); // denied, not false: 50,000 < 60,000
+        assert_eq!((sim.out.root_messages, sim.out.denied_attempt_messages), (2, 2));
+        assert_eq!(sim.out.exhaustion, 0);
+    }
+
+    /// R5.3, R5.4, R5.9, R5.11 on a hand-built trace.
+    #[test]
+    fn denial_slack_and_starvation_metrics_on_a_hand_built_trace() {
+        let sc = two_subs();
+        let mut sim = Sim::new(&sc, Strategy::StaticQuota, 1, 100_000); // 50,000 each
+        sim.workers[0].req = req(60_000, 40_000);
+        sim.workers[1].req = req(50_000, 30_000);
+
+        sim.now = 1_000_000;
+        sim.handle(Event::Decide { worker: 0 }); // denied; free 100,000: false and early
+        sim.now = 6_000_000;
+        sim.handle(Event::Decide { worker: 0 }); // retry of the same request: denied again
+        sim.handle(Event::Decide { worker: 1 }); // admitted
+        sim.now = 11_000_000;
+        sim.handle(Event::Decide { worker: 0 }); // denied; free 50,000 < 60,000: not false
+        let o = &sim.out;
+        assert_eq!((o.attempts, o.admitted, o.denials), (4, 1, 3));
+        assert_eq!((o.false_denials, o.early_false_denials), (2, 2));
+        assert_eq!((o.requests, o.requests_false_denied, o.requests_early_false_denied), (2, 1, 1));
+        assert_eq!(o.peak_slack, 20_000);
+        assert_eq!(o.root_messages, 0);
+        // False starvation of sub-agent 0: from the false denial at 1 s to the
+        // denial at 11 s that is not false, which is also the exhaustion time.
+        assert_eq!(o.false_starvation_max, vec![10_000_000, 0]);
+        assert_eq!(o.exhaustion, 11_000_000);
+
+        // Sub-agent 0 starves from its first denial (1 s) to its next admission (16 s).
+        sim.ledgers[1].avail = 60_000;
+        sim.now = 16_000_000;
+        sim.handle(Event::Decide { worker: 0 });
+        assert_eq!(sim.out.starvation_max, vec![15_000_000, 0]);
+        assert_eq!(sim.out.peak_slack, 40_000);
+
+        // False but not early: free 8,000 ≥ w = 6,000, but 8,000 < 0.1 · B.
+        let mut sim = Sim::new(&sc, Strategy::StaticQuota, 1, 100_000);
+        sim.ledgers[1] = Ledger { avail: 5_000, reserved: 0, spent: 45_000 };
+        sim.ledgers[2] = Ledger { avail: 3_000, reserved: 0, spent: 47_000 };
+        sim.workers[0].req = req(6_000, 6_000);
+        sim.handle(Event::Decide { worker: 0 });
+        assert_eq!((sim.out.false_denials, sim.out.early_false_denials), (1, 0));
+    }
+
+    /// R3.3, R5.6: Hierarchical top-up messages, grant size and in-flight money.
+    #[test]
+    fn hierarchical_top_up_messages_and_grants() {
+        let sc = two_subs();
+        // Root keeps 200,000; each sub-agent gets 100,000 < 2 · 54,720.
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 400_000);
+        sim.workers[0].req = req(10_000, 5_000);
+        sim.handle(Event::Decide { worker: 0 });
+        assert!(sim.topup_pending[0]);
+        assert_eq!(sim.out.root_messages, 1);
+        sim.handle(Event::TopUpAtRoot { sub: 0 }); // B / (4K) = 50,000
+        assert_eq!((sim.ledgers[ROOT].avail, sim.in_flight, sim.out.root_messages), (150_000, 50_000, 2));
+        sim.handle(Event::Grant { sub: 0, amount: 50_000 });
+        assert_eq!((sim.ledgers[1].avail, sim.in_flight), (140_000, 0));
+        assert!(!sim.topup_pending[0], "140,000 ≥ 109,440: no new request");
+        sim.check_conservation();
+        // A zero grant starts the back-off.
+        sim.topup_pending[1] = true;
+        sim.handle(Event::Grant { sub: 1, amount: 0 });
+        assert!(sim.backing_off[1] && !sim.topup_pending[1]);
+    }
+
+    /// R3.4, R5.6: Optimistic sync messages and the admission rule.
+    #[test]
+    fn optimistic_sync_and_admission() {
+        let sc = two_subs();
+        let mut sim = Sim::new(&sc, Strategy::Optimistic, 1, 100_000);
+        sim.ledgers[1].reserved = 7_000;
+        sim.ledgers[2].spent = 9_000;
+        sim.handle(Event::SyncTick);
+        assert_eq!(sim.out.root_messages, 2);
+        sim.handle(Event::SyncAtRoot { sub: 0, committed: 7_000 });
+        sim.handle(Event::SyncAtRoot { sub: 1, committed: 9_000 });
+        assert_eq!((sim.reported.clone(), sim.out.root_messages), (vec![7_000, 9_000], 4));
+        sim.handle(Event::SyncReply { sub: 1, others: 7_000 });
+        assert_eq!(sim.known_others[1], 7_000);
+        assert!(sim.admits(2, 1, 84_000)); // 7,000 + 9,000 + 84,000 = B
+        assert!(!sim.admits(2, 1, 84_001));
+    }
+
+    /// R5.10, R5.15, R5.16 by hand.
+    #[test]
+    fn fairness_shortfall_by_hand() {
+        let sc = two_subs(); // max worst case 54,720
+        let r = Reference { spent: 0, spent_per_sub: vec![80_000, 20_000], budget: 100_000 };
+        // Entitled min(80,000, 50,000) and 20,000; got 40,000 and 20,000:
+        // shortfall 10,000 < one worst case, but > 10% of 50,000.
+        let f = fairness(&sc, &r, &[40_000, 20_000]);
+        assert_eq!((f.shortfall, f.unfair, f.unfair_relative), (10_000, 0, 1));
+        // Jain over r = (0.8, 1.0): 1.8² / (2 · 1.64)
+        assert!((f.jain_index - 3.24 / 3.28).abs() < 1e-12);
+        let r = Reference { spent: 0, spent_per_sub: vec![200_000, 200_000], budget: 200_000 };
+        // Entitled 100,000 each; sub-agent 0 got nothing.
+        let f = fairness(&sc, &r, &[0, 100_000]);
+        assert_eq!((f.shortfall, f.unfair, f.unfair_relative), (100_000, 1, 1));
+        assert!((f.jain_index - 0.5).abs() < 1e-12);
+    }
+
+    /// The timeline has one sample every 10 s from 0 to 900 s; spend never falls,
+    /// committed never exceeds B for a hard strategy, and entitlements match R5.10.
+    #[test]
+    fn timeline_and_entitlements() {
+        let sc = Scenario::skewed();
+        let r = reference(&sc, 2);
+        for s in Strategy::COMPARED {
+            let out = simulate(&sc, s, 2, &r);
+            assert_eq!(out.timeline.len(), 91, "{s:?}");
+            assert_eq!(out.timeline[0], (0, 0));
+            assert!(out.timeline.windows(2).all(|w| w[0].0 <= w[1].0), "{s:?}: spend fell");
+            assert!(out.timeline.iter().all(|(spent, committed)| spent <= committed));
+            assert!(out.timeline.last().is_some_and(|(spent, _)| *spent <= out.spent));
+            if s != Strategy::Optimistic {
+                assert!(out.timeline.iter().all(|(_, committed)| *committed <= out.budget), "{s:?}");
+            }
+            let guaranteed = r.budget / sc.sub_agents as Money;
+            assert_eq!(out.entitlement_per_sub, r.spent_per_sub.iter().map(|d| (*d).min(guaranteed)).collect::<Vec<_>>());
+        }
+    }
+
+    /// Tracing changes nothing, and the trace adds up to the run's totals.
+    #[test]
+    fn trace_matches_the_run() {
+        for sc in [Scenario::uniform(), Scenario::skewed()] {
+            let r = reference(&sc, 1);
+            for s in Strategy::COMPARED {
+                let (out, t) = simulate_traced(&sc, s, 1, &r);
+                assert_eq!(out, simulate(&sc, s, 1, &r), "{s:?}");
+                assert_eq!(t.calls.len() as u64, out.admitted, "{s:?}");
+                assert_eq!(t.calls.iter().map(|c| c.actual).sum::<Money>(), out.spent, "{s:?}");
+                assert!(t.calls.iter().all(|c| c.admitted < c.settled && c.actual <= c.worst_case), "{s:?}");
+                assert!(t.calls.windows(2).all(|p| p[0].admitted <= p[1].admitted), "{s:?}");
+                assert_eq!(t.waits.iter().map(|w| u64::from(w.denials)).sum::<u64>(), out.denials, "{s:?}");
+                assert_eq!(t.waits.iter().map(|w| u64::from(w.false_denials)).sum::<u64>(), out.false_denials);
+                // A wait can start just after the run's end: a request issued before it is decided one trip later.
+                assert!(t.waits.iter().all(|w| w.start <= w.end), "{s:?}");
+                assert_eq!(t.initial_avail.iter().sum::<Money>(), if s == Strategy::Optimistic { 0 } else { out.budget });
+                // Hierarchical starts sub-agents at half their share, so it always tops up.
+                assert_eq!(!t.grants.is_empty(), s == Strategy::Hierarchical, "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn budget_scale_metrics_use_the_largest_call() {
+        let sc = Scenario::skewed();
+        let r = reference(&sc, 1);
+        let out = simulate(&sc, Strategy::Central, 1, &r);
+        let m: std::collections::HashMap<_, _> = out.metrics().into_iter().collect();
+        assert_eq!(sc.max_worst_case(), 8_000 * 3 + 2_048 * 15);
+        assert!((m["budget_max_calls"] - r.budget as f64 / sc.max_worst_case() as f64).abs() < 1e-9);
+        assert_eq!(m["overshoot_max_calls"], 0.0);
+    }
+}

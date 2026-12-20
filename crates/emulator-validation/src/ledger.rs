@@ -1,0 +1,266 @@
+//! Spec 01 task D3: budget ledgers in one DynamoDB table (R8.2, R8.5).
+//!
+//! One item per ledger: `pk`, and `avail`, `reserved`, `spent` as numbers in µ$.
+//! The DynamoDB item is the authority; every change is one conditional write, so
+//! concurrent workers cannot over-admit.
+
+use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::error::DisplayErrorContext;
+use aws_sdk_dynamodb::types::{
+    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
+    TableStatus, TransactWriteItem, Update,
+};
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub type Money = i64;
+
+/// The balances of one ledger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Balance {
+    pub avail: Money,
+    pub reserved: Money,
+    pub spent: Money,
+}
+
+impl Balance {
+    pub fn total(&self) -> Money {
+        self.avail + self.reserved + self.spent
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reservation {
+    Admitted,
+    /// `avail < w`: nothing changed.
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopUp {
+    Granted,
+    /// The source ledger holds less than the amount: nothing changed.
+    SourceShort,
+}
+
+pub(crate) fn err<E: std::error::Error>(e: E) -> String {
+    let full = DisplayErrorContext(e).to_string();
+    // Drop the raw HTTP response the SDK appends.
+    full.find(" (").map_or(full.clone(), |i| full[..i].to_string())
+}
+
+fn n(v: Money) -> AttributeValue {
+    AttributeValue::N(v.to_string())
+}
+
+fn key(pk: &str) -> AttributeValue {
+    AttributeValue::S(pk.to_string())
+}
+
+fn number(item: &HashMap<String, AttributeValue>, field: &str) -> Result<Money, String> {
+    item.get(field)
+        .and_then(|v| v.as_n().ok())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| format!("{field} missing or not an integer"))
+}
+
+fn balance_of(item: &HashMap<String, AttributeValue>) -> Result<Balance, String> {
+    Ok(Balance { avail: number(item, "avail")?, reserved: number(item, "reserved")?, spent: number(item, "spent")? })
+}
+
+/// A table of ledgers.
+#[derive(Clone)]
+pub struct Ledgers {
+    client: Client,
+    table: String,
+}
+
+impl Ledgers {
+    /// Creates the table (on demand, key `pk`) and waits until it is ACTIVE.
+    pub async fn create(client: Client, table: &str) -> Result<Self, String> {
+        client
+            .create_table()
+            .table_name(table)
+            .attribute_definitions(
+                AttributeDefinition::builder()
+                    .attribute_name("pk")
+                    .attribute_type(ScalarAttributeType::S)
+                    .build()
+                    .map_err(err)?,
+            )
+            .key_schema(KeySchemaElement::builder().attribute_name("pk").key_type(KeyType::Hash).build().map_err(err)?)
+            .billing_mode(BillingMode::PayPerRequest)
+            .send()
+            .await
+            .map_err(err)?;
+        for _ in 0..60 {
+            let d = client.describe_table().table_name(table).send().await.map_err(err)?;
+            if d.table().and_then(|t| t.table_status()) == Some(&TableStatus::Active) {
+                return Ok(Self { client, table: table.to_string() });
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(format!("table {table} not ACTIVE after 30 s"))
+    }
+
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
+    /// Creates ledger `pk` with `avail` and nothing reserved or spent. Fails if it exists.
+    pub async fn open(&self, pk: &str, avail: Money) -> Result<(), String> {
+        if avail < 0 {
+            return Err(format!("ledger {pk}: initial avail {avail} < 0"));
+        }
+        self.client
+            .put_item()
+            .table_name(&self.table)
+            .item("pk", key(pk))
+            .item("avail", n(avail))
+            .item("reserved", n(0))
+            .item("spent", n(0))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Reserves the worst case `w` if `avail ≥ w` (R2.2).
+    pub async fn reserve(&self, pk: &str, w: Money) -> Result<Reservation, String> {
+        if w <= 0 {
+            return Err(format!("ledger {pk}: worst case {w} must be > 0"));
+        }
+        let out = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", key(pk))
+            .update_expression("SET avail = avail - :w, reserved = reserved + :w")
+            .condition_expression("avail >= :w")
+            .expression_attribute_values(":w", n(w))
+            .send()
+            .await;
+        match out {
+            Ok(_) => Ok(Reservation::Admitted),
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_conditional_check_failed_exception()) => {
+                Ok(Reservation::Denied)
+            }
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    /// Settles a reservation of `w` at actual cost `a` and releases `w − a` (R2.3).
+    /// `a > w` would break the bound, so it is refused before any write; so is
+    /// settling more than is reserved.
+    pub async fn settle(&self, pk: &str, w: Money, a: Money) -> Result<(), String> {
+        if w <= 0 || !(0..=w).contains(&a) {
+            return Err(format!("ledger {pk}: settle needs 0 ≤ a ≤ w and w > 0, got a = {a}, w = {w}"));
+        }
+        self.client
+            .update_item()
+            .table_name(&self.table)
+            .key("pk", key(pk))
+            .update_expression("SET reserved = reserved - :w, spent = spent + :a, avail = avail + :r")
+            .condition_expression("reserved >= :w")
+            .expression_attribute_values(":w", n(w))
+            .expression_attribute_values(":a", n(a))
+            .expression_attribute_values(":r", n(w - a))
+            .send()
+            .await
+            .map_err(|e| format!("ledger {pk}: settle w = {w}, a = {a}: {}", err(e)))?;
+        Ok(())
+    }
+
+    /// Releases a reservation that was never used (settle at 0).
+    pub async fn release(&self, pk: &str, w: Money) -> Result<(), String> {
+        self.settle(pk, w, 0).await
+    }
+
+    /// Moves `g` from ledger `from` to ledger `to` in one transaction, conditioned
+    /// on `from.avail ≥ g` (R8.5). `token` makes a retry idempotent: the same token
+    /// sent again within DynamoDB's idempotency window applies the move once.
+    pub async fn top_up(&self, from: &str, to: &str, g: Money, token: &str) -> Result<TopUp, String> {
+        if g <= 0 || from == to {
+            return Err(format!("top-up {from} → {to}: needs g > 0 and two ledgers, got g = {g}"));
+        }
+        let update = |pk: &str, expr: &str, cond: &str| -> Result<TransactWriteItem, String> {
+            let u = Update::builder()
+                .table_name(&self.table)
+                .key("pk", key(pk))
+                .update_expression(expr)
+                .condition_expression(cond)
+                .expression_attribute_values(":g", n(g))
+                .build()
+                .map_err(err)?;
+            Ok(TransactWriteItem::builder().update(u).build())
+        };
+        let out = self
+            .client
+            .transact_write_items()
+            .transact_items(update(from, "SET avail = avail - :g", "avail >= :g")?)
+            // The receiver must exist; a missing one would otherwise be created with only `avail`.
+            .transact_items(update(to, "SET avail = avail + :g", "attribute_exists(pk)")?)
+            .client_request_token(token)
+            .send()
+            .await;
+        match out {
+            Ok(_) => Ok(TopUp::Granted),
+            Err(e) => {
+                use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+                // Reasons are per item, in order: [0] is the source's `avail >= :g`.
+                if let Some(TransactWriteItemsError::TransactionCanceledException(x)) = e.as_service_error() {
+                    let codes: Vec<&str> = x.cancellation_reasons().iter().map(|r| r.code().unwrap_or("")).collect();
+                    if codes.first() == Some(&"ConditionalCheckFailed") && codes.get(1).is_some_and(|c| *c != "ConditionalCheckFailed") {
+                        return Ok(TopUp::SourceShort);
+                    }
+                    return Err(format!("top-up {from} → {to} cancelled, reasons {codes:?}"));
+                }
+                Err(err(e))
+            }
+        }
+    }
+
+    /// Strongly consistent balance of one ledger.
+    pub async fn balance(&self, pk: &str) -> Result<Balance, String> {
+        let got = self
+            .client
+            .get_item()
+            .table_name(&self.table)
+            .key("pk", key(pk))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(err)?;
+        let item = got.item().ok_or_else(|| format!("ledger {pk} does not exist"))?;
+        balance_of(item).map_err(|e| format!("ledger {pk}: {e}"))
+    }
+
+    /// Every ledger in the table, strongly consistent, sorted by key.
+    pub async fn all(&self) -> Result<Vec<(String, Balance)>, String> {
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let page = self
+                .client
+                .scan()
+                .table_name(&self.table)
+                .consistent_read(true)
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(err)?;
+            for item in page.items() {
+                let pk = item.get("pk").and_then(|v| v.as_s().ok()).ok_or("item without pk")?.clone();
+                let b = balance_of(item).map_err(|e| format!("ledger {pk}: {e}"))?;
+                out.push((pk, b));
+            }
+            start = page.last_evaluated_key().cloned();
+            if start.is_none() {
+                break;
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+}
