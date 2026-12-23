@@ -48,6 +48,8 @@ const times = (n, f) => Array.from({ length: n }, () => f);
 
 const next = click(".slide.active .nextpt");
 const strat = (id, s) => click(`#${id} button[data-v=${s}]`);
+// Several clicks at the same moment (one cue that changes two controls).
+const clicks = (...sels) => now(async p => { for (const sel of sels) await p.$eval(sel, el => el.click()); });
 // One action list per deck, chosen by the presentation's folder name.
 const DECKS = {
   "01-central-vs-local-baseline": {
@@ -85,20 +87,23 @@ const DECKS = {
     4: [right, click("#ptCut")],
     5: [right, next, next, next],
     6: [right, next, next],
-    7: [right, strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic"),
-      seq(click('#rpCase button[data-v="quietest cut off"]'), strat("rpStrat", "Hierarchical"))],
+    // Every strategy on both cases, each replay in full.
+    7: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic"),
+      clicks('#rpCase button[data-v="quietest cut off"]', "#rpStrat button[data-v=Central]"),
+      strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic")],
     8: [right, click("#lvMet button[data-v=liveness_spend_cut]")],
     9: [right],
-    10: [right, click("#hiMet button[data-v=utilization]"), seq(click("#hiSide button[data-v=quietest]"), click("#hiMet button[data-v=liveness_admitted_cut]"))],
+    10: [right, click("#hiMet button[data-v=utilization]"), clicks("#hiSide button[data-v=quietest]", "#hiMet button[data-v=liveness_admitted_cut]")],
     11: [right],
     12: [right, click("#tcNext"), click("#tcNext"), click("#tcNext"), seq(click("#tcNext"), click("#tcNext"))],
     13: [right, seq(...times(14, click("#tbNext"))), seq(click("#tbNext"), click("#tbNext"))],
     14: [right],
     15: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=strands]")],
     16: [right],
-    17: [right],
+    17: [right, next, next],
     18: [right],
     19: [right],
+    20: [right],
   },
 };
 const deck = path.basename(path.dirname(path.resolve(html)));
