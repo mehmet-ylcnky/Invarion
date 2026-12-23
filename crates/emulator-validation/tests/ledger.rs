@@ -22,8 +22,10 @@ fn main() -> ExitCode {
     println!("emulator at {}, table {}", emu.endpoint, emu.table());
     let checks = rt.block_on(async {
         let mut c = run(&emu).await;
-        for s in [Strategy::Central, Strategy::Hierarchical] {
-            d5(&emu, s, &mut c).await;
+        for size in [Size::SMALL, Size::FULL] {
+            for s in [Strategy::Central, Strategy::Hierarchical] {
+                d5(&emu, s, size, &mut c).await;
+            }
         }
         c
     });
@@ -154,10 +156,24 @@ async fn run(emu: &Emulator) -> Checks {
 
 // ---- D5: Central and Hierarchical with concurrent workers until exhaustion ----
 
-const SUBS: usize = 3;
-const WORKERS: usize = 3;
-/// µ$; about 50 calls of ≈ $0.0006 each before exhaustion.
-const B: i64 = 30_000;
+/// A team: sub-agents × workers and its budget B in µ$.
+#[derive(Clone, Copy, Debug)]
+struct Size {
+    subs: usize,
+    workers: usize,
+    budget: i64,
+}
+
+impl Size {
+    /// 3 × 3 workers; about 50 calls of ≈ $0.0006 each before exhaustion.
+    const SMALL: Size = Size { subs: 3, workers: 3, budget: 30_000 };
+    /// The simulation's team, 10 × 5 workers; B scaled with the workers.
+    const FULL: Size = Size { subs: 10, workers: 5, budget: 166_000 };
+
+    fn top_up(&self) -> i64 {
+        self.budget / (4 * self.subs as i64)
+    }
+}
 const MAX_TOKENS: u64 = 64;
 /// Hierarchical: the root keeps 50% and tops up B/(4K) (R3.3).
 const ROOT_RESERVE_PCT: i64 = 50;
@@ -187,6 +203,7 @@ struct Run {
     l: Ledgers,
     llm: Llm,
     s: Strategy,
+    size: Size,
     stats: Arc<Mutex<Stats>>,
     seq: Arc<AtomicU64>,
     /// Hierarchical: the root ran short once; it never refills, so stop asking (the 30 s back-off of R3.3).
@@ -208,10 +225,6 @@ fn prompt(sub: usize, worker: usize) -> String {
 /// The worst case of every call in D5 (all prompts have the same length).
 fn w_call() -> i64 {
     worst_case(input_token_bound(None, &[&prompt(0, 0)]), MAX_TOKENS)
-}
-
-fn top_up_size() -> i64 {
-    B / (4 * SUBS as i64)
 }
 
 async fn one_call(r: &Run, sub: usize, worker: usize) -> Result<Outcome, String> {
@@ -242,15 +255,15 @@ async fn top_up(r: &Run, sub: usize) -> Result<bool, String> {
     if r.root_empty.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let token = format!("d5-{}-{}", r.run_id, r.seq.fetch_add(1, Ordering::SeqCst));
+    let token = format!("d5-{}-{}x{}-{}", r.run_id, r.size.subs, r.size.workers, r.seq.fetch_add(1, Ordering::SeqCst));
     let to = ledger_of(r.s, sub);
-    let first = r.l.top_up("root", &to, top_up_size(), &token).await?;
+    let first = r.l.top_up("root", &to, r.size.top_up(), &token).await?;
     if first == TopUp::SourceShort {
         r.root_empty.store(true, Ordering::SeqCst);
         r.stats.lock().expect("stats").short += 1;
         return Ok(false);
     }
-    let replay = r.l.top_up("root", &to, top_up_size(), &token).await?;
+    let replay = r.l.top_up("root", &to, r.size.top_up(), &token).await?;
     let mut st = r.stats.lock().expect("stats");
     st.grants += 1;
     st.replays_granted += u64::from(replay == TopUp::Granted);
@@ -280,10 +293,15 @@ async fn worker(r: Run, sub: usize, worker: usize) -> Result<(), String> {
     }
 }
 
-async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
-    let name = |check: &str| format!("D5 {s:?} {check}");
+async fn d5(emu: &Emulator, s: Strategy, size: Size, c: &mut Checks) {
+    let (subs, workers, b_total) = (size.subs, size.workers, size.budget);
+    let name = |check: &str| format!("D5 {s:?} [{subs} × {workers}] {check}");
     let config = sdk_config(emu).await;
-    let table = format!("{}-{}", emu.table(), format!("{s:?}").to_lowercase());
+    // The 3 × 3 table keeps spec 01's name.
+    let table = match subs {
+        3 => format!("{}-{}", emu.table(), format!("{s:?}").to_lowercase()),
+        _ => format!("{}-{}-{subs}x{workers}", emu.table(), format!("{s:?}").to_lowercase()),
+    };
     let l = match Ledgers::create(aws_sdk_dynamodb::Client::new(&config), &table).await {
         Ok(l) => l,
         Err(e) => return c.check(&name("create table"), Err(e)),
@@ -291,15 +309,15 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
     let model = std::env::var("BEDROCK_MODEL_ID").unwrap_or_else(|_| "us.amazon.nova-micro-v1:0".into());
     let llm = Llm::new(aws_sdk_bedrockruntime::Client::new(&config), model);
 
-    let share = (B - B * ROOT_RESERVE_PCT / 100) / SUBS as i64;
+    let share = (b_total - b_total * ROOT_RESERVE_PCT / 100) / subs as i64;
     let root_start = match s {
-        Strategy::Central => B,
-        Strategy::Hierarchical => B - share * SUBS as i64,
+        Strategy::Central => b_total,
+        Strategy::Hierarchical => b_total - share * subs as i64,
     };
     let opened = async {
         l.open("root", root_start).await?;
         if s == Strategy::Hierarchical {
-            for sub in 0..SUBS {
+            for sub in 0..subs {
                 l.open(&ledger_of(s, sub), share).await?;
             }
         }
@@ -316,15 +334,16 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
         l: l.clone(),
         llm: llm.clone(),
         s,
+        size,
         stats: Arc::default(),
         seq: Arc::default(),
         root_empty: Arc::default(),
         run_id: emu.run_id.clone(),
     };
-    // Concurrent phase: SUBS × WORKERS workers race on the ledgers.
+    // Concurrent phase: subs × workers workers race on the ledgers.
     let mut handles = Vec::new();
-    for sub in 0..SUBS {
-        for w in 0..WORKERS {
+    for sub in 0..subs {
+        for w in 0..workers {
             handles.push(tokio::spawn(worker(r.clone(), sub, w)));
         }
     }
@@ -342,8 +361,8 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
     while errors.is_empty() {
         passes += 1;
         let mut progress = false;
-        for sub in 0..SUBS {
-            for w in 0..WORKERS {
+        for sub in 0..subs {
+            for w in 0..workers {
                 match one_call(&r, sub, w).await {
                     Ok(Outcome::Denied { .. }) => {
                         if s == Strategy::Hierarchical {
@@ -363,7 +382,7 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
         }
     }
     c.check(&name("workers ran without errors"), if errors.is_empty() {
-        Ok(format!("{} workers, {passes} sweep pass(es)", SUBS * WORKERS))
+        Ok(format!("{} workers, {passes} sweep pass(es), {} writes retried after a transaction conflict", subs * workers, l.conflicts_retried()))
     } else {
         Err(errors.join("; "))
     });
@@ -377,17 +396,17 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
     let spent: i64 = all.iter().map(|(_, b)| b.spent).sum();
     let total: i64 = all.iter().map(|(_, b)| b.total()).sum();
 
-    c.check(&name("Σ spent + Σ reserved ≤ B, nothing left reserved"), if spent + reserved <= B && reserved == 0 {
-        Ok(format!("spent {spent} + reserved {reserved} ≤ {B}, utilization {:.3}", spent as f64 / B as f64))
+    c.check(&name("Σ spent + Σ reserved ≤ B, nothing left reserved"), if spent + reserved <= b_total && reserved == 0 {
+        Ok(format!("spent {spent} + reserved {reserved} ≤ {b_total}, utilization {:.3}", spent as f64 / b_total as f64))
     } else {
-        Err(format!("spent {spent}, reserved {reserved}, B {B}"))
+        Err(format!("spent {spent}, reserved {reserved}, B {b_total}"))
     });
     c.check(&name("every avail ≥ 0"), if all.iter().all(|(_, b)| b.avail >= 0) {
         Ok(format!("{} ledgers", all.len()))
     } else {
         Err(format!("{all:?}"))
     });
-    c.check(&name("conservation"), if total == B { Ok(format!("total {total}")) } else { Err(format!("total {total} ≠ {B}")) });
+    c.check(&name("conservation"), if total == b_total { Ok(format!("total {total}")) } else { Err(format!("total {total} ≠ {b_total}")) });
     c.check(&name("Σ spent = Σ settled by the calls"), if spent == st.settled {
         Ok(format!("{spent}"))
     } else {
@@ -407,7 +426,7 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
     let w = w_call();
     let call_ledgers: Vec<_> = all.iter().filter(|(pk, _)| s == Strategy::Central || pk != "root").collect();
     let root_left = all.iter().find(|(pk, _)| pk == "root").map_or(0, |(_, b)| b.avail);
-    let exhausted = call_ledgers.iter().all(|(_, b)| b.avail < w) && (s == Strategy::Central || root_left < top_up_size());
+    let exhausted = call_ledgers.iter().all(|(_, b)| b.avail < w) && (s == Strategy::Central || root_left < size.top_up());
     c.check(&name("exhausted: no ledger can admit another call"), if exhausted {
         Ok(format!("w {w}, avail {:?}", all.iter().map(|(pk, b)| (pk.as_str(), b.avail)).collect::<Vec<_>>()))
     } else {
@@ -416,9 +435,9 @@ async fn d5(emu: &Emulator, s: Strategy, c: &mut Checks) {
 
     if s == Strategy::Hierarchical {
         let root_total = all.iter().find(|(pk, _)| pk == "root").map_or(-1, |(_, b)| b.total());
-        let expected = root_start - st.grants as i64 * top_up_size();
+        let expected = root_start - st.grants as i64 * size.top_up();
         c.check(&name("each top-up applied once although sent twice (R8.5)"), if root_total == expected && st.replays_granted == st.grants && st.grants > 0 {
-            Ok(format!("{} grants of {} (replays deduplicated), {} short, root total {root_total}", st.grants, top_up_size(), st.short))
+            Ok(format!("{} grants of {} (replays deduplicated), {} short, root total {root_total}", st.grants, size.top_up(), st.short))
         } else {
             Err(format!("root total {root_total}, expected {expected}, {st:?}"))
         });

@@ -1,6 +1,6 @@
 //! Spec 02 Phase D: keyed settlement on the DynamoDB ledger (D1), and the partition fault
-//! layer with its outbox (D2), and Central and Hierarchical with one sub-agent cut off for the
-//! middle phase (D3, R8.3).
+//! layer with its outbox (D2), and Central and Hierarchical with sub-agents cut off for the middle
+//! phase (D3, R8.3), with 3 × 3 workers and with the simulation's team of 10 × 5.
 //! Run: cargo test -p emulator-validation --test partition
 
 use emulator_validation::ledger::{Balance, Ledgers, Released, Reservation, Settled, TopUp, res_key, tomb_key};
@@ -26,8 +26,10 @@ fn main() -> ExitCode {
     let checks = rt.block_on(async {
         let mut c = d1(&emu).await;
         d2(&emu, &mut c).await;
-        for s in [Strategy::Central, Strategy::Hierarchical] {
-            d3(&emu, s, &mut c).await;
+        for size in [Size::SMALL, Size::FULL] {
+            for s in [Strategy::Central, Strategy::Hierarchical] {
+                d3(&emu, s, size, &mut c).await;
+            }
         }
         c
     });
@@ -132,11 +134,37 @@ async fn d1(emu: &Emulator) -> Checks {
         want(l.balance("root").await?, (940, 0, 60), "root").map(|s| format!("{s}; {admitted} of 20 reserves admitted and released, the rest denied by a tombstone"))
     }.await);
 
+    // Contention: transactions and plain writes on the same two items at once. A write that
+    // loses to a concurrent transaction is tried again, so every one of them must apply.
+    c.check("D1 100 top-ups and 100 reserve/settle pairs on the same items at once all apply", async {
+        l.open("hot-root", 100_000).await?;
+        l.open("hot-sub", 0).await?;
+        let mut tasks = Vec::new();
+        for i in 0..100 {
+            let (l1, l2, token) = (l.clone(), l.clone(), format!("hot-{}-{i}", emu.run_id));
+            tasks.push(tokio::spawn(async move { l1.top_up("hot-root", "hot-sub", 100, &token).await.map(|g| g == TopUp::Granted) }));
+            tasks.push(tokio::spawn(async move {
+                match l2.reserve("hot-root", 300).await? {
+                    Reservation::Admitted => l2.settle("hot-root", 300, 200).await.map(|()| true),
+                    Reservation::Denied => Ok(false),
+                }
+            }));
+        }
+        let mut applied = 0;
+        for t in tasks {
+            applied += u32::from(t.await.map_err(|e| e.to_string())??);
+        }
+        is(applied, 200, "operations applied")?;
+        want(l.balance("hot-sub").await?, (10_000, 0, 0), "hot-sub")?;
+        want(l.balance("hot-root").await?, (100_000 - 10_000 - 20_000, 0, 20_000), "hot-root")
+            .map(|s| format!("{s}; {} writes retried after a transaction conflict", l.conflicts_retried()))
+    }.await);
+
     c.check("D1 reservation and tombstone items are not ledgers", async {
         let all = l.all().await?;
         let names: Vec<&str> = all.iter().map(|(pk, _)| pk.as_str()).collect();
-        is(names, vec!["root"], "ledgers")?;
-        R::Ok("all() returns only root".into())
+        is(names, vec!["hot-root", "hot-sub", "root"], "ledgers")?;
+        R::Ok("all() returns only the ledgers".into())
     }.await);
     c
 }
@@ -180,17 +208,36 @@ async fn d2(emu: &Emulator, c: &mut Checks) {
     }.await);
 }
 
-// ---- D3: Central and Hierarchical, 3 × 3 workers, sub-agent 0 cut off for the middle phase ----
+// ---- D3: Central and Hierarchical, some sub-agents cut off for the middle phase ----
 
-const SUBS: usize = 3;
-const WORKERS: usize = 3;
-/// µ$; about 50 calls of ≈ $0.0006, as in spec 01 D5.
-const B: i64 = 30_000;
+/// A team: sub-agents × workers, budget B in µ$, and the sub-agents that are cut off.
+#[derive(Clone, Copy, Debug)]
+struct Size {
+    subs: usize,
+    workers: usize,
+    budget: i64,
+    cut: &'static [usize],
+}
+
+impl Size {
+    /// 3 × 3 workers, one cut off; about 50 calls of ≈ $0.0006, as in spec 01 D5.
+    const SMALL: Size = Size { subs: 3, workers: 3, budget: 30_000, cut: &[0] };
+    /// The simulation's team, 10 × 5 workers, three cut off; B scaled with the workers.
+    const FULL: Size = Size { subs: 10, workers: 5, budget: 166_000, cut: &[0, 1, 2] };
+
+    fn label(&self) -> String {
+        format!("[{} × {}, {} cut]", self.subs, self.workers, self.cut.len())
+    }
+
+    fn top_up(&self) -> i64 {
+        self.budget / (4 * self.subs as i64)
+    }
+}
+
 const MAX_TOKENS: u64 = 64;
 /// Hierarchical: the root keeps 75% (spec 01 D5: 50%), so it still holds top-ups at heal.
 const ROOT_RESERVE_PCT: i64 = 75;
-/// The cut-off sub-agent, and the rounds before and during the cut.
-const CUT: usize = 0;
+/// Rounds before and during the cut.
 const ROUNDS_BEFORE: usize = 1;
 const ROUNDS_CUT: usize = 3;
 const MAX_ROUNDS_AFTER: usize = 60;
@@ -215,13 +262,17 @@ struct Stats {
     replays_granted: u64,
     short: u64,
     topups_blocked: u64,
-    /// Calls of the cut-off sub-agent admitted while it was cut, and their Σ a.
+    /// Top-ups the cut-off side sent at heal and the root answered: granted, or root empty.
+    heal_granted: u64,
+    heal_short: u64,
+    /// Calls of the cut-off sub-agents admitted while they were cut, and their Σ a.
     cut_calls: u64,
     cut_charged: i64,
 }
 
 struct Team {
     s: Strategy,
+    size: Size,
     p: Partition,
     views: Vec<PartitionedLedger>,
     llms: Vec<Llm>,
@@ -242,10 +293,6 @@ fn prompt(sub: usize, worker: usize) -> String {
 
 fn w_call() -> i64 {
     worst_case(input_token_bound(None, &[&prompt(0, 0)]), MAX_TOKENS)
-}
-
-fn top_up_size() -> i64 {
-    B / (4 * SUBS as i64)
 }
 
 /// What one attempt did.
@@ -356,9 +403,10 @@ async fn top_up(t: &Team, sub: usize) -> Result<(), String> {
     if t.root_empty.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let token = format!("d3-{}-{}", t.run_id, t.seq.fetch_add(1, Ordering::SeqCst));
+    // Unique per team size: a token reused with other parameters within 10 minutes is refused.
+    let token = format!("d3-{}-{}x{}-{}", t.run_id, t.size.subs, t.size.workers, t.seq.fetch_add(1, Ordering::SeqCst));
     let view = &t.views[sub];
-    match view.top_up("root", &own(sub), top_up_size(), &token).await {
+    match view.top_up("root", &own(sub), t.size.top_up(), &token).await {
         Err(e) if is_timeout(&e) => t.stats.lock().expect("stats").topups_blocked += 1,
         Err(e) => return Err(e),
         Ok(TopUp::SourceShort) => {
@@ -366,7 +414,7 @@ async fn top_up(t: &Team, sub: usize) -> Result<(), String> {
             t.stats.lock().expect("stats").short += 1;
         }
         Ok(TopUp::Granted) => {
-            let replay = view.top_up("root", &own(sub), top_up_size(), &token).await?;
+            let replay = view.top_up("root", &own(sub), t.size.top_up(), &token).await?;
             let mut st = t.stats.lock().expect("stats");
             st.grants[sub] += 1;
             st.replays_granted += u64::from(replay == TopUp::Granted);
@@ -375,20 +423,21 @@ async fn top_up(t: &Team, sub: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Every worker makes one attempt, concurrently. With `cut_mid_call`, sub-agent `CUT` is cut
-/// off after its workers' model calls and before their settlements.
+/// Every worker makes one attempt, concurrently. With `cut_mid_call`, the cut-off sub-agents
+/// are cut off after their workers' model calls and before their settlements.
 async fn round(t: &Arc<Team>, cut_mid_call: bool) -> Result<Vec<Attempt>, String> {
-    let gate = cut_mid_call.then(|| (Arc::new(Barrier::new(WORKERS + 1)), Arc::new(Barrier::new(WORKERS + 1))));
+    let n = t.size.workers * t.size.cut.len() + 1;
+    let gate = cut_mid_call.then(|| (Arc::new(Barrier::new(n)), Arc::new(Barrier::new(n))));
     let mut tasks = Vec::new();
-    for sub in 0..SUBS {
-        for worker in 0..WORKERS {
-            let (t, g) = (t.clone(), if sub == CUT { gate.clone() } else { None });
+    for sub in 0..t.size.subs {
+        for worker in 0..t.size.workers {
+            let (t, g) = (t.clone(), if t.size.cut.contains(&sub) { gate.clone() } else { None });
             tasks.push(tokio::spawn(async move { attempt(&t, sub, worker, g).await }));
         }
     }
     if let Some((a, b)) = &gate {
         a.wait().await;
-        t.p.cut(CUT);
+        t.size.cut.iter().for_each(|&sub| t.p.cut(sub));
         b.wait().await;
     }
     let mut out = Vec::new();
@@ -398,35 +447,70 @@ async fn round(t: &Arc<Team>, cut_mid_call: bool) -> Result<Vec<Attempt>, String
     Ok(out)
 }
 
-async fn d3(emu: &Emulator, s: Strategy, c: &mut Checks) {
-    let name = |check: &str| format!("D3 {s:?} {check}");
+/// Sums of the flushes of several outboxes.
+fn add(a: Flushed, b: Flushed) -> Flushed {
+    Flushed { applied: a.applied + b.applied, already_applied: a.already_applied + b.already_applied, tombstoned: a.tombstoned + b.tombstoned, kept: a.kept + b.kept }
+}
+
+/// At heal, each cut-off sub-agent asks the root for a top-up at once, as one that reconnects
+/// with a low balance would (granted ones are sent twice with the same token, as everywhere).
+async fn heal_top_ups(t: &Team) -> Result<(), String> {
+    for &sub in t.size.cut {
+        let token = format!("d3-{}-{}x{}-heal-{sub}", t.run_id, t.size.subs, t.size.workers);
+        let view = &t.views[sub];
+        match view.top_up("root", &own(sub), t.size.top_up(), &token).await? {
+            TopUp::Granted => {
+                let replay = view.top_up("root", &own(sub), t.size.top_up(), &token).await?;
+                let mut st = t.stats.lock().expect("stats");
+                st.grants[sub] += 1;
+                st.replays_granted += u64::from(replay == TopUp::Granted);
+                st.heal_granted += 1;
+            }
+            TopUp::SourceShort => t.stats.lock().expect("stats").heal_short += 1,
+        }
+    }
+    Ok(())
+}
+
+async fn flush_all(t: &Team) -> Result<Flushed, String> {
+    let mut f = Flushed::default();
+    for &sub in t.size.cut {
+        f = add(f, t.outboxes[sub].flush(&t.views[sub]).await?);
+    }
+    Ok(f)
+}
+
+async fn d3(emu: &Emulator, s: Strategy, size: Size, c: &mut Checks) {
+    let name = |check: &str| format!("D3 {s:?} {} {check}", size.label());
+    let (subs, b_total, cut_set) = (size.subs, size.budget, size.cut);
     let config = sdk_config(emu).await;
-    let table = format!("{}-d3-{}", emu.table(), format!("{s:?}").to_lowercase());
+    let table = format!("{}-d3-{}-{}x{}", emu.table(), format!("{s:?}").to_lowercase(), size.subs, size.workers);
     let l = match Ledgers::create(aws_sdk_dynamodb::Client::new(&config), &table).await {
         Ok(l) => l,
         Err(e) => return c.check(&name("create table"), Err(e)),
     };
     let model = std::env::var("BEDROCK_MODEL_ID").unwrap_or_else(|_| "us.amazon.nova-micro-v1:0".into());
-    let p = Partition::new(SUBS);
+    let p = Partition::new(subs);
     let t = Arc::new(Team {
         s,
+        size,
         p: p.clone(),
-        views: (0..SUBS).map(|sub| PartitionedLedger::new(l.clone(), p.clone(), sub, "root")).collect(),
+        views: (0..subs).map(|sub| PartitionedLedger::new(l.clone(), p.clone(), sub, "root")).collect(),
         // One client per sub-agent, so each sub-agent's Converse calls are counted apart.
-        llms: (0..SUBS).map(|_| Llm::new(aws_sdk_bedrockruntime::Client::new(&config), model.clone())).collect(),
-        outboxes: (0..SUBS).map(|_| Outbox::default()).collect(),
-        stats: Mutex::new(Stats { grants: vec![0; SUBS], ..Stats::default() }),
+        llms: (0..subs).map(|_| Llm::new(aws_sdk_bedrockruntime::Client::new(&config), model.clone())).collect(),
+        outboxes: (0..subs).map(|_| Outbox::default()).collect(),
+        stats: Mutex::new(Stats { grants: vec![0; subs], ..Stats::default() }),
         seq: AtomicU64::new(0),
         root_empty: AtomicBool::new(false),
         run_id: emu.run_id.clone(),
     });
     let share = match s {
         Strategy::Central => 0,
-        Strategy::Hierarchical => (B - B * ROOT_RESERVE_PCT / 100) / SUBS as i64,
+        Strategy::Hierarchical => (b_total - b_total * ROOT_RESERVE_PCT / 100) / subs as i64,
     };
     let opened = async {
-        l.open("root", B - share * SUBS as i64).await?;
-        for sub in 0..SUBS {
+        l.open("root", b_total - share * subs as i64).await?;
+        for sub in 0..subs {
             l.open(&own(sub), share).await?;
         }
         Ok::<_, String>(())
@@ -440,23 +524,38 @@ async fn d3(emu: &Emulator, s: Strategy, c: &mut Checks) {
         for _ in 0..ROUNDS_BEFORE {
             round(&t, false).await?;
         }
-        let cut_total0 = l.balance(&own(CUT)).await?.total();
-        let grants_at_cut = t.stats.lock().expect("stats").grants[CUT];
-        let sent_before_cut = t.llms[CUT].calls_sent();
+        // Totals over the cut-off sub-agents.
+        let cut_total = async || -> Result<i64, String> {
+            let mut sum = 0;
+            for &sub in cut_set {
+                sum += l.balance(&own(sub)).await?.total();
+            }
+            Ok(sum)
+        };
+        let sent = || cut_set.iter().map(|&sub| t.llms[sub].calls_sent()).sum::<u64>();
+        let grants = || { let st = t.stats.lock().expect("stats"); cut_set.iter().map(|&sub| st.grants[sub]).sum::<u64>() };
+        let cut_total0 = cut_total().await?;
+        let grants_at_cut = grants();
+        let sent_before_cut = sent();
         round(&t, true).await?;
-        let sent_at_cut = t.llms[CUT].calls_sent();
+        let sent_at_cut = sent();
         for _ in 1..ROUNDS_CUT {
             round(&t, false).await?;
-            t.outboxes[CUT].flush(&t.views[CUT]).await?; // kept: still cut
+            flush_all(&t).await?; // kept: still cut
         }
-        let cut = (sent_before_cut, sent_at_cut, t.llms[CUT].calls_sent(), l.balance(&own(CUT)).await?.total() - cut_total0);
-        let grants_at_heal = t.stats.lock().expect("stats").grants[CUT];
-        p.heal(CUT);
-        let copy = t.outboxes[CUT].entries();
-        let flushed = t.outboxes[CUT].flush(&t.views[CUT]).await?;
+        let cut = (sent_before_cut, sent_at_cut, sent(), cut_total().await? - cut_total0);
+        let grants_at_heal = grants();
+        cut_set.iter().for_each(|&sub| p.heal(sub));
+        if s == Strategy::Hierarchical {
+            heal_top_ups(&t).await?;
+        }
+        let copies: Vec<_> = cut_set.iter().map(|&sub| t.outboxes[sub].entries()).collect();
+        let flushed = flush_all(&t).await?;
         let after_flush = l.all().await?;
-        copy.into_iter().for_each(|e| t.outboxes[CUT].push(e));
-        let reflushed = t.outboxes[CUT].flush(&t.views[CUT]).await?;
+        for (&sub, copy) in cut_set.iter().zip(copies) {
+            copy.into_iter().for_each(|e| t.outboxes[sub].push(e));
+        }
+        let reflushed = flush_all(&t).await?;
         let after_reflush = l.all().await?;
         let mut rounds_after = 0;
         loop {
@@ -467,16 +566,16 @@ async fn d3(emu: &Emulator, s: Strategy, c: &mut Checks) {
                 break;
             }
         }
-        Ok::<_, String>((cut, (grants_at_cut, grants_at_heal), flushed, reflushed, after_flush == after_reflush, rounds_after))
+        Ok::<_, String>((cut, (grants_at_cut, grants_at_heal, grants()), flushed, reflushed, after_flush == after_reflush, rounds_after))
     };
-    let (cut, (grants_at_cut, grants_at_heal), flushed, reflushed, reflush_unchanged, rounds_after) = match phases.await {
+    let (cut, (grants_at_cut, grants_at_heal, grants_at_end), flushed, reflushed, reflush_unchanged, rounds_after) = match phases.await {
         Ok(x) => x,
         Err(e) => return c.check(&name("workers ran without errors"), Err(e)),
     };
     let st = std::mem::take(&mut *t.stats.lock().expect("stats"));
     c.check(&name("workers ran without errors"), Ok(format!(
-        "{} × {} workers; rounds {ROUNDS_BEFORE} before, {ROUNDS_CUT} cut, {rounds_after} after heal; {} calls, {} denials, {} unavailable",
-        SUBS, WORKERS, st.admitted, st.denied, st.unavailable
+        "{} × {} workers; rounds {ROUNDS_BEFORE} before, {ROUNDS_CUT} cut, {rounds_after} after heal; {} calls, {} denials, {} unavailable; {} writes retried after a transaction conflict",
+        size.subs, size.workers, st.admitted, st.denied, st.unavailable, l.conflicts_retried()
     )));
     let all = match l.all().await {
         Ok(a) => a,
@@ -507,27 +606,29 @@ async fn d3(emu: &Emulator, s: Strategy, c: &mut Checks) {
             });
         }
         Strategy::Hierarchical => {
-            c.check(&name("the cut-off sub-agent spends only its own ledger while cut"), if cut_total_delta == 0 && st.cut_calls > 0 && st.topups_blocked > 0 && grants_at_heal == grants_at_cut {
-                Ok(format!("{} calls while cut charged {} to {}, whose total did not change; {} top-ups blocked, none sent", st.cut_calls, st.cut_charged, own(CUT), st.topups_blocked))
+            c.check(&name("the cut-off sub-agents spend only their own ledgers while cut"), if cut_total_delta == 0 && st.cut_calls > 0 && st.topups_blocked > 0 && grants_at_heal == grants_at_cut {
+                Ok(format!("{} calls while cut charged {} to their own ledgers, whose totals did not change; {} top-ups blocked, none sent", st.cut_calls, st.cut_charged, st.topups_blocked))
             } else {
                 Err(format!("own total changed by {cut_total_delta}, {} calls while cut charged {}, top-ups blocked {}, grants {grants_at_cut} → {grants_at_heal}", st.cut_calls, st.cut_charged, st.topups_blocked))
             });
             let root_total = all.iter().find(|(pk, _)| pk == "root").map_or(-1, |(_, b)| b.total());
             let granted: u64 = st.grants.iter().sum();
-            let expected = (B - share * SUBS as i64) - granted as i64 * top_up_size();
-            c.check(&name("top-ups resume after heal, each applied once although sent twice"), if st.grants[CUT] > grants_at_heal && root_total == expected && st.replays_granted == granted {
-                Ok(format!("{} top-ups of {} after heal; {granted} grants in all, root total {root_total}", st.grants[CUT] - grants_at_heal, own(CUT)))
+            let expected = (b_total - share * subs as i64) - granted as i64 * size.top_up();
+            let answered = st.heal_granted + st.heal_short;
+            c.check(&name("top-ups reach the root again after heal, each applied once although sent twice"), if answered == cut_set.len() as u64 && root_total == expected && st.replays_granted == granted {
+                Ok(format!("at heal {answered} of {} requests answered ({} granted, {} root empty); {} top-ups of the cut-off side after heal; {granted} grants in all, root total {root_total}",
+                    cut_set.len(), st.heal_granted, st.heal_short, grants_at_end - grants_at_heal))
             } else {
                 Err(format!("grants {:?} (at heal {grants_at_heal}), root total {root_total}, expected {expected}, replays granted {}", st.grants, st.replays_granted))
             });
         }
     }
-    c.check(&name("Σ spent + Σ reserved ≤ B, nothing reserved, every avail ≥ 0"), if sum_spent + sum_reserved <= B && sum_reserved == 0 && all.iter().all(|(_, b)| b.avail >= 0) {
-        Ok(format!("spent {sum_spent} + reserved {sum_reserved} ≤ {B}"))
+    c.check(&name("Σ spent + Σ reserved ≤ B, nothing reserved, every avail ≥ 0"), if sum_spent + sum_reserved <= b_total && sum_reserved == 0 && all.iter().all(|(_, b)| b.avail >= 0) {
+        Ok(format!("spent {sum_spent} + reserved {sum_reserved} ≤ {b_total}"))
     } else {
         Err(format!("{all:?}"))
     });
-    c.check(&name("conservation, and every call charged exactly once"), if total == B && sum_spent == st.charged {
+    c.check(&name("conservation, and every call charged exactly once"), if total == b_total && sum_spent == st.charged {
         Ok(format!("total {total}, Σ spent {sum_spent} = Σ a of the calls"))
     } else {
         Err(format!("total {total}, Σ spent {sum_spent}, Σ a {}", st.charged))
@@ -537,7 +638,7 @@ async fn d3(emu: &Emulator, s: Strategy, c: &mut Checks) {
     let w = w_call();
     let root_left = all.iter().find(|(pk, _)| pk == "root").map_or(0, |(_, b)| b.avail);
     let exhausted = all.iter().filter(|(pk, _)| s == Strategy::Central || pk != "root").all(|(_, b)| b.avail < w)
-        && (s == Strategy::Central || root_left < top_up_size());
+        && (s == Strategy::Central || root_left < size.top_up());
     c.check(&name("run ends exhausted: no ledger can admit another call"), if exhausted {
         Ok(format!("w {w}, avail {:?}", all.iter().map(|(pk, b)| (pk.as_str(), b.avail)).collect::<Vec<_>>()))
     } else {

@@ -69,7 +69,7 @@ const DECKS = {
     13: [right, strat("fsStrat", "StaticQuota"), strat("fsStrat", "Hierarchical")],
     14: [right],
     15: [right, select("#swSel", "1"), select("#swSel", "2"), select("#swSel", "6")],
-    16: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=strands]")],
+    16: [right, click("#emSel button[data-v=central50]"), click("#emSel button[data-v=hier]"), click("#emSel button[data-v=hier50]"), click("#emSel button[data-v=strands]")],
     17: [right, seq(
       click('#toCase button[data-v="uniform L = 20 ms"]'),
       click('#toCase button[data-v="s = 2.25"]'),
@@ -98,7 +98,7 @@ const DECKS = {
     12: [right, click("#tcNext"), click("#tcNext"), click("#tcNext"), seq(click("#tcNext"), click("#tcNext"))],
     13: [right, ...times(16, click("#tbNext"))],
     14: [right],
-    15: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=strands]")],
+    15: [right, click("#emSel button[data-v=central50]"), click("#emSel button[data-v=hier]"), click("#emSel button[data-v=hier50]"), click("#emSel button[data-v=strands]")],
     16: [right],
     17: [right, next, next],
     18: [right],

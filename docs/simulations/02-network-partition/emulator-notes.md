@@ -8,12 +8,12 @@ Working notes for the Emulator validation section of the report (R8). Emulator: 
 |---|---|---|
 | D1 | `tests/partition.rs`, D1 checks | Keyed ledger operations (`src/ledger.rs`). `reserve_keyed` writes `res#<id>` in the transaction that reserves, and fails if `tomb#<id>` exists. `settle_keyed` and `release_keyed` delete `res#<id>` on the condition that it exists. A second settle or release of an id applies nothing. A release for an id with no reservation writes `tomb#<id>`, in a transaction that checks `res#<id>` is still absent, and a later reserve with that id is denied. |
 | D2 | `src/partition.rs` unit tests; `tests/partition.rs`, D2 check | The fault layer `PartitionedLedger` and the in-memory `Outbox`. While a sub-agent is cut off, all 7 operation kinds on the root's ledger fail with a synthetic timeout and are not sent; its own ledger and the other sub-agents are unaffected. After heal, a flush applies each entry once, and sending the same entries again applies nothing. |
-| D3 | `tests/partition.rs`, D3 checks | Central and Hierarchical with 3 sub-agents × 3 concurrent workers and real Converse calls. Sub-agent 0 is cut for 3 of the rounds, starting in the middle of its calls, then the rounds continue until no ledger can admit another call. |
+| D3 | `tests/partition.rs`, D3 checks | Central and Hierarchical with concurrent workers and real Converse calls, at two team sizes: 3 sub-agents × 3 workers with sub-agent 0 cut off, and the simulation's team of 10 × 5 with sub-agents 0–2 cut off. The cut lasts 3 rounds and starts in the middle of the cut-off side's calls; then the rounds continue until no ledger can admit another call. At heal, each cut-off Hierarchical sub-agent sends a top-up request at once. |
 | D4 | `tests/strands_partition.rs` | Spec 01 D7's Strands orchestrator with 3 sub-agents as tools. Each sub-agent tops up from the orchestrator's ledger through `PartitionedLedger`, and `worker_1` is cut for 15 of 35 rounds. |
 
-Spec 01's ledger, llm and strands tests pass unchanged after the Phase D changes. The only changes to shared code are additions: the keyed operations, `Ledgers::new`, and `Llm::converse`, the sending half of `Llm::call`.
+Spec 01's ledger, llm and strands tests pass after the Phase D changes, with the same results. The changes to shared code are the keyed operations, `Ledgers::new`, `Llm::converse` (the sending half of `Llm::call`), and the retries after a transaction conflict in every ledger write.
 
-## Results (one run each, 2026-12-23)
+## Results (one run each, 2026-12-23; the 10 × 5 runs and the conflict retries were added 2026-12-24)
 
 **D3 Central** (47 calls, 37 denials, 6 unavailable):
 - The cut-off side sent no Converse call while cut. 3 calls were in flight when the cut started.
@@ -28,6 +28,11 @@ Spec 01's ledger, llm and strands tests pass unchanged after the Phase D changes
 - After heal it got a top-up, applied once although sent twice (9 grants in all).
 - The same safety, conservation and call-count checks held (45 calls). The run ended exhausted.
 
+**D3 at the simulation's team size, 10 × 5 workers, sub-agents 0–2 cut off, B = 166,000 µ$:**
+- Central (266 calls, 30 unavailable): no Converse call from the cut-off side while cut, with 15 calls in flight at the cut. Their 15 settlements were applied once after heal, the 30 releases were tombstoned, and a second flush applied nothing. Spent 165,186, nothing left reserved, conservation held, and calls sent equal reservations (266).
+- Hierarchical (250 calls): the cut-off sub-agents made 24 calls while cut, all on their own ledgers, whose totals did not change; 7 top-ups were blocked and none was sent. At heal all 3 top-up requests reached the root again and were answered. The root had already handed out its reserve (30 grants in all, each applied once although sent twice), so they came back "root empty". Spent 155,250, conservation held, calls sent equal reservations (250).
+- Whether the root still holds money at heal depends on the run: in reruns of the 3 × 3 team the heal request was sometimes granted and sometimes answered "root empty". The check therefore asks that every request after heal reaches the root and is answered, not that it is granted.
+
 **D4 Strands** (35 rounds: 3 before, 15 cut, 17 healed):
 - While cut, `worker_1` made 6 model calls on its own ledger, then was denied 9 times instead of overspending. All 13 of its top-up requests were blocked and none was sent, and its ledger's total did not change.
 - After heal it received 5 top-ups. All 20 grants of the run were applied once although sent twice.
@@ -36,6 +41,9 @@ Spec 01's ledger, llm and strands tests pass unchanged after the Phase D changes
 - Model calls sent equal reservations for every agent (69, 35, 26 and 35), and there were no usage bound violations.
 
 ## Findings
+
+- **Correctness, not scale.** These tests check protocol properties: nothing overspent, each settlement applied exactly once, no request sent from the cut-off side, calls sent equal reservations. A violation of any of them needs only one cut-off sub-agent next to a healthy one, which is why the 3 × 3 team covers them, and why the TLA+ models use two sub-agents or one sender. The 10 × 5 runs show that the same properties hold with the simulation's team and five times the concurrent writes. The sizes of the effects (liveness, overshoot, recovery) come from the simulation, not from here. Each emulator test is one run, so its counts are examples, not estimates.
+- **Transaction conflicts are retried, but the emulator produced none.** DynamoDB cancels a transaction with the reason `TransactionConflict`, or a plain write with `TransactionConflictException`, when another transaction holds the same item. The AWS SDKs do not retry these, so the ledger now retries them itself, up to 8 times with a back-off of 10, 20, 40 … ms; a retried top-up keeps its client request token. A check that sends 100 top-ups and 100 reserve-and-settle pairs on the same two items at once applied all 200, and the emulator reported no conflict in it or in any other run. So the retry path is in place but has not been exercised against real conflicts, and nothing here measures DynamoDB's behaviour under load (about 1,000 writes per second on one item).
 
 - **Transactions behave as the design needs.** `TransactWriteItems` with an Update, a Put and a ConditionCheck, or a Delete and an Update, commits or cancels as a whole. The cancellation reasons are reported per item (`ConditionalCheckFailed` or `None`), which is how a denial is told apart from a duplicate id or an applied settlement.
 - **The race between a late reserve and its release was not triggered.** In 20 concurrent pairs the reserve always landed first, even when the release was started first. A release needs two round trips before it writes a tombstone, and a reserve needs one. The release-before-reserve order is covered by a sequential check. That a race of the two transactions leaves nothing reserved rests on the transactions' serializability and on the TLC model (A4), not on this test.

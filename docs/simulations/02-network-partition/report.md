@@ -217,11 +217,12 @@ The partition is injected in the client: all ledgers live in one local AWS Emula
 | Fault layer and outbox (4 unit tests, 1 emulator check) | While cut, all 7 operation kinds on the root fail unsent; after heal a flush applies each entry once and a re-send applies nothing |
 | Central, 3 × 3 concurrent workers, one sub-agent cut for 3 rounds starting mid-call | 0 Converse calls from the cut-off side while cut; the 3 settlements of calls in flight at the cut were applied once after heal; a second flush applied nothing; 47 calls sent = 47 reservations; within `B`, conserved, nothing left reserved |
 | Hierarchical, same setup | The cut-off sub-agent made 5 calls on its own ledger, whose total did not change; its top-ups were blocked unsent, then resumed after heal, each applied once although sent twice |
+| Central and Hierarchical, the simulation's team of 10 × 5 workers with 3 sub-agents cut off | The same checks hold. Central: 0 calls from the cut-off side while cut, the 15 settlements of calls in flight applied once after heal, 266 calls sent = 266 reservations. Hierarchical: 24 calls on the cut-off sub-agents' own ledgers, whose totals did not change; every top-up after heal reached the root and was answered |
 | Strands orchestrator + 3 sub-agents as tools, sub-agents topping up from the orchestrator's ledger, one cut for 15 of 35 rounds | While cut: 6 model calls on its own ledger, then 9 denials instead of overspending, 13 top-ups blocked; after heal: 5 top-ups. No overshoot; model calls sent = reservations for every agent |
 
 Spec 01's emulator tests pass unchanged. In the 20 concurrent pairs the reserve always landed first, so the collision of a late reserve with its release relies on serializable transactions and on the TLC model. Client-side injection also never produces a lost reply after a reservation, because a blocked request is not sent. Every Central release found no reservation and wrote a tombstone.
 
-What this method tests is the protocol's reaction to a missing reply: unavailability, the outbox, re-sent settlements and top-ups, and applying each at most once. It does not test the network, its latency, a request that reaches DynamoDB but whose reply is lost, or DynamoDB's own availability.
+These are checks of correctness, not of scale. One cut-off sub-agent next to healthy ones is enough to break any of them, so the 3 × 3 team covers them; the 10 × 5 runs confirm them at the simulation's team size. The sizes of the effects come from the simulation, and each emulator test is one run. What this method tests is the protocol's reaction to a missing reply: unavailability, the outbox, re-sent settlements and top-ups, and applying each at most once. It does not test the network, its latency, a request that reaches DynamoDB but whose reply is lost, or DynamoDB's own availability.
 
 ## 8. Threats to validity
 
@@ -233,6 +234,7 @@ What this method tests is the protocol's reaction to a missing reply: unavailabi
 - **Recovery for Hierarchical is defined as the first top-up after heal,** which mixes protocol delay with waiting for demand.
 - **Small formal models.** Two sub-agents and `B = 4` for Optimistic; one sender and two ids for the outbox.
 - **Client-side fault injection** on the emulator, with synthetic token counts and a scripted orchestrator.
+- **Emulator tests ran once each,** with at most 50 workers. A write that loses to a concurrent DynamoDB transaction on the same item is retried by the ledger, but the emulator produced no such conflict, so that path is untested, and DynamoDB under load is not measured.
 
 ## 9. Reproduce
 
