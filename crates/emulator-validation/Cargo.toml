@@ -39,3 +39,7 @@ harness = false
 [[test]]
 name = "strands"
 harness = false
+
+[[test]]
+name = "partition"
+harness = false

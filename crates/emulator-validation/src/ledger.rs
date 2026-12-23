@@ -3,12 +3,17 @@
 //! One item per ledger: `pk`, and `avail`, `reserved`, `spent` as numbers in µ$.
 //! The DynamoDB item is the authority; every change is one conditional write, so
 //! concurrent workers cannot over-admit.
+//!
+//! Spec 02 D1 adds keyed operations: `reserve_keyed` also writes an item `res#<id>`, and
+//! `settle_keyed` and `release_keyed` delete it in the same transaction, so a re-sent
+//! settlement or release applies at most once. A release for an id that was never reserved
+//! leaves a tombstone `tomb#<id>`, and a later `reserve_keyed` with that id is denied.
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
-    TableStatus, TransactWriteItem, Update,
+    AttributeDefinition, AttributeValue, BillingMode, ConditionCheck, Delete, KeySchemaElement, KeyType, Put,
+    ScalarAttributeType, TableStatus, TransactWriteItem, Update,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -43,6 +48,35 @@ pub enum TopUp {
     SourceShort,
 }
 
+/// Spec 02: the outcome of a keyed settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Applied,
+    /// `res#<id>` was already gone: an earlier send was applied, nothing changed.
+    AlreadyApplied,
+}
+
+/// Spec 02: the outcome of a keyed release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    Released,
+    /// No reservation with this id: a tombstone now denies any later reserve with it.
+    Tombstoned,
+}
+
+/// Item keys of a reservation and of its tombstone.
+pub fn res_key(id: &str) -> String {
+    format!("res#{id}")
+}
+
+pub fn tomb_key(id: &str) -> String {
+    format!("tomb#{id}")
+}
+
+fn is_ledger(pk: &str) -> bool {
+    !pk.starts_with("res#") && !pk.starts_with("tomb#")
+}
+
 pub(crate) fn err<E: std::error::Error>(e: E) -> String {
     let full = DisplayErrorContext(e).to_string();
     // Drop the raw HTTP response the SDK appends.
@@ -62,6 +96,11 @@ fn number(item: &HashMap<String, AttributeValue>, field: &str) -> Result<Money, 
         .and_then(|v| v.as_n().ok())
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| format!("{field} missing or not an integer"))
+}
+
+/// Whether transaction item `i` failed its condition.
+fn failed(codes: &[String], i: usize) -> bool {
+    codes.get(i).is_some_and(|c| c == "ConditionalCheckFailed")
 }
 
 fn balance_of(item: &HashMap<String, AttributeValue>) -> Result<Balance, String> {
@@ -236,6 +275,123 @@ impl Ledgers {
         balance_of(item).map_err(|e| format!("ledger {pk}: {e}"))
     }
 
+    /// Spec 02 D1: reserves `w` under reservation `id`, in one transaction that updates the
+    /// ledger, writes `res#<id>` and checks that `tomb#<id>` does not exist. Denied if
+    /// `avail < w` or the id is tombstoned; reusing an open id is an error.
+    pub async fn reserve_keyed(&self, pk: &str, id: &str, w: Money) -> Result<Reservation, String> {
+        if w <= 0 {
+            return Err(format!("ledger {pk}: worst case {w} must be > 0"));
+        }
+        let ledger = self.update(pk, "SET avail = avail - :w, reserved = reserved + :w", "avail >= :w", &[(":w", w)])?;
+        let res = Put::builder()
+            .table_name(&self.table)
+            .item("pk", key(&res_key(id)))
+            .item("ledger", key(pk))
+            .item("w", n(w))
+            .condition_expression("attribute_not_exists(pk)")
+            .build()
+            .map_err(err)?;
+        let tomb = self.absent(&tomb_key(id))?;
+        match self.transact(vec![ledger, TransactWriteItem::builder().put(res).build(), tomb]).await? {
+            None => Ok(Reservation::Admitted),
+            Some(c) if failed(&c, 1) => Err(format!("ledger {pk}: reservation id {id} is already open")),
+            Some(c) if failed(&c, 0) || failed(&c, 2) => Ok(Reservation::Denied),
+            Some(c) => Err(format!("reserve {id} on {pk} cancelled, reasons {c:?}")),
+        }
+    }
+
+    /// Spec 02 D1: settles reservation `id` of `w` at `a`, deleting `res#<id>` on the condition
+    /// that it exists. A second settle of the same id finds it gone and applies nothing.
+    pub async fn settle_keyed(&self, pk: &str, id: &str, w: Money, a: Money) -> Result<Settled, String> {
+        if w <= 0 || !(0..=w).contains(&a) {
+            return Err(format!("ledger {pk}: settle needs 0 ≤ a ≤ w and w > 0, got a = {a}, w = {w}"));
+        }
+        let ledger = self.update(
+            pk,
+            "SET reserved = reserved - :w, spent = spent + :a, avail = avail + :r",
+            "reserved >= :w",
+            &[(":w", w), (":a", a), (":r", w - a)],
+        )?;
+        match self.transact(vec![self.delete_res(id)?, ledger]).await? {
+            None => Ok(Settled::Applied),
+            Some(c) if failed(&c, 0) => Ok(Settled::AlreadyApplied),
+            Some(c) => Err(format!("settle {id} on {pk} cancelled, reasons {c:?}")),
+        }
+    }
+
+    /// Spec 02 D1: releases reservation `id` of `w`. If no such reservation exists, writes the
+    /// tombstone `tomb#<id>` in a transaction that checks `res#<id>` is still absent, so a
+    /// reserve that races with it either lands first (and is released) or is denied.
+    pub async fn release_keyed(&self, pk: &str, id: &str, w: Money) -> Result<Released, String> {
+        if w <= 0 {
+            return Err(format!("ledger {pk}: worst case {w} must be > 0"));
+        }
+        for _ in 0..2 {
+            let ledger = self.update(pk, "SET reserved = reserved - :w, avail = avail + :w", "reserved >= :w", &[(":w", w)])?;
+            match self.transact(vec![self.delete_res(id)?, ledger]).await? {
+                None => return Ok(Released::Released),
+                Some(c) if !failed(&c, 0) => return Err(format!("release {id} on {pk} cancelled, reasons {c:?}")),
+                Some(_) => {}
+            }
+            let tomb = Put::builder().table_name(&self.table).item("pk", key(&tomb_key(id))).build().map_err(err)?;
+            match self.transact(vec![TransactWriteItem::builder().put(tomb).build(), self.absent(&res_key(id))?]).await? {
+                None => return Ok(Released::Tombstoned),
+                Some(c) if failed(&c, 1) => {} // the reservation was written meanwhile: release it
+                Some(c) => return Err(format!("tombstone {id} cancelled, reasons {c:?}")),
+            }
+        }
+        Err(format!("release {id} on {pk}: reservation kept reappearing"))
+    }
+
+    /// Whether an item with key `pk` exists (strongly consistent); for checks on `res#`/`tomb#`.
+    pub async fn exists(&self, pk: &str) -> Result<bool, String> {
+        let got = self.client.get_item().table_name(&self.table).key("pk", key(pk)).consistent_read(true).send().await.map_err(err)?;
+        Ok(got.item().is_some())
+    }
+
+    fn update(&self, pk: &str, expr: &str, cond: &str, values: &[(&str, Money)]) -> Result<TransactWriteItem, String> {
+        let mut u = Update::builder().table_name(&self.table).key("pk", key(pk)).update_expression(expr).condition_expression(cond);
+        for (name, v) in values {
+            u = u.expression_attribute_values(*name, n(*v));
+        }
+        Ok(TransactWriteItem::builder().update(u.build().map_err(err)?).build())
+    }
+
+    fn delete_res(&self, id: &str) -> Result<TransactWriteItem, String> {
+        let d = Delete::builder()
+            .table_name(&self.table)
+            .key("pk", key(&res_key(id)))
+            .condition_expression("attribute_exists(pk)")
+            .build()
+            .map_err(err)?;
+        Ok(TransactWriteItem::builder().delete(d).build())
+    }
+
+    /// A condition check that item `pk` does not exist.
+    fn absent(&self, pk: &str) -> Result<TransactWriteItem, String> {
+        let c = ConditionCheck::builder()
+            .table_name(&self.table)
+            .key("pk", key(pk))
+            .condition_expression("attribute_not_exists(pk)")
+            .build()
+            .map_err(err)?;
+        Ok(TransactWriteItem::builder().condition_check(c).build())
+    }
+
+    /// Runs a transaction: `None` if it committed, or the cancellation reason code per item.
+    async fn transact(&self, items: Vec<TransactWriteItem>) -> Result<Option<Vec<String>>, String> {
+        use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+        match self.client.transact_write_items().set_transact_items(Some(items)).send().await {
+            Ok(_) => Ok(None),
+            Err(e) => match e.as_service_error() {
+                Some(TransactWriteItemsError::TransactionCanceledException(x)) => {
+                    Ok(Some(x.cancellation_reasons().iter().map(|r| r.code().unwrap_or("").to_string()).collect()))
+                }
+                _ => Err(err(e)),
+            },
+        }
+    }
+
     /// Every ledger in the table, strongly consistent, sorted by key.
     pub async fn all(&self) -> Result<Vec<(String, Balance)>, String> {
         let mut out = Vec::new();
@@ -252,6 +408,9 @@ impl Ledgers {
                 .map_err(err)?;
             for item in page.items() {
                 let pk = item.get("pk").and_then(|v| v.as_s().ok()).ok_or("item without pk")?.clone();
+                if !is_ledger(&pk) {
+                    continue;
+                }
                 let b = balance_of(item).map_err(|e| format!("ledger {pk}: {e}"))?;
                 out.push((pk, b));
             }
