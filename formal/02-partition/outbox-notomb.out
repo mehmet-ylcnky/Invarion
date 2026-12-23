@@ -1,0 +1,314 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 66 and seed -6670478125602711232 with 14 workers on 14 cores with 7282MB heap and 64MB offheap memory [pid: 10535] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/02-partition/SettlementOutbox.tla
+Parsing file /tmp/tlc-5665722187225540708/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-5665722187225540708/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-5665722187225540708/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-5665722187225540708/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-5665722187225540708/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-5665722187225540708/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-5665722187225540708/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module SettlementOutbox
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module SettlementOutbox
+Starting... (2026-12-20 23:16:04)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-20 23:16:04.
+Progress(21) at 2026-12-20 23:16:06: 197,176 states generated, 51,688 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 51688 total distinct states at (2026-12-20 23:16:06)
+Error: Temporal property Liveness was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ wOf = <<0, 0>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"idle", "idle">>
+/\ spent = 0
+/\ outbox = {}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {}
+/\ reqNet = {}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "up"
+/\ tombs = {}
+
+State 2: <Request(2,2) line 77, col 5 to line 81, col 99 of module SettlementOutbox>
+/\ wOf = <<0, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"idle", "waiting">>
+/\ spent = 0
+/\ outbox = {}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "up"
+/\ tombs = {}
+
+State 3: <Request(1,2) line 77, col 5 to line 81, col 99 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"waiting", "waiting">>
+/\ spent = 0
+/\ outbox = {}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {}
+/\ reqNet = {[id |-> 1, w |-> 2], [id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "up"
+/\ tombs = {}
+
+State 4: <Next line 171, col 8 to line 171, col 42 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"waiting", "waiting">>
+/\ spent = 0
+/\ outbox = {}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {[id |-> 1, ok |-> TRUE]}
+/\ avail = 0
+/\ link = "up"
+/\ tombs = {}
+
+State 5: <Timeout(2) line 85, col 5 to line 88, col 104 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"waiting", "gaveup">>
+/\ spent = 0
+/\ outbox = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {[id |-> 1, ok |-> TRUE]}
+/\ avail = 0
+/\ link = "up"
+/\ tombs = {}
+
+State 6: <Next line 167, col 8 to line 167, col 40 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"running", "gaveup">>
+/\ spent = 0
+/\ outbox = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 0
+/\ link = "up"
+/\ tombs = {}
+
+State 7: <Cut line 152, col 9 to line 152, col 152 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"running", "gaveup">>
+/\ spent = 0
+/\ outbox = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 0
+/\ link = "down"
+/\ tombs = {}
+
+State 8: <CallEnd(1,0) line 99, col 5 to line 103, col 104 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = { [kind |-> "settle", id |-> 1, a |-> 0],
+  [kind |-> "release", id |-> 2, a |-> 0] }
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 0
+/\ link = "down"
+/\ tombs = {}
+
+State 9: <Heal line 153, col 9 to line 153, col 152 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = { [kind |-> "settle", id |-> 1, a |-> 0],
+  [kind |-> "release", id |-> 2, a |-> 0] }
+/\ net = {}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 0
+/\ link = "healed"
+/\ tombs = {}
+
+State 10: <Next line 169, col 8 to line 169, col 32 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<0, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = { [kind |-> "settle", id |-> 1, a |-> 0],
+  [kind |-> "release", id |-> 2, a |-> 0] }
+/\ net = {[kind |-> "settle", id |-> 1, a |-> 0]}
+/\ outcome = <<"none", "none">>
+/\ open = {[id |-> 1, w |-> 2]}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 0
+/\ link = "healed"
+/\ tombs = {}
+
+State 11: <Next line 172, col 8 to line 172, col 35 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {1}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = { [kind |-> "settle", id |-> 1, a |-> 0],
+  [kind |-> "release", id |-> 2, a |-> 0] }
+/\ net = {}
+/\ outcome = <<"settled", "none">>
+/\ open = {}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "healed"
+/\ tombs = {}
+
+State 12: <Next line 169, col 8 to line 169, col 32 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {1}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = { [kind |-> "settle", id |-> 1, a |-> 0],
+  [kind |-> "release", id |-> 2, a |-> 0] }
+/\ net = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ outcome = <<"settled", "none">>
+/\ open = {}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "healed"
+/\ tombs = {}
+
+State 13: <Next line 170, col 8 to line 170, col 40 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ net = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ outcome = <<"settled", "none">>
+/\ open = {}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "healed"
+/\ tombs = {}
+
+State 14: <Next line 172, col 8 to line 172, col 35 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {2}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ net = {}
+/\ outcome = <<"settled", "none">>
+/\ open = {}
+/\ reqNet = {[id |-> 2, w |-> 2]}
+/\ repNet = {}
+/\ avail = 2
+/\ link = "healed"
+/\ tombs = {}
+
+State 15: <Next line 171, col 8 to line 171, col 42 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {2}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = {[kind |-> "release", id |-> 2, a |-> 0]}
+/\ net = {}
+/\ outcome = <<"settled", "none">>
+/\ open = {[id |-> 2, w |-> 2]}
+/\ reqNet = {}
+/\ repNet = {[id |-> 2, ok |-> TRUE]}
+/\ avail = 0
+/\ link = "healed"
+/\ tombs = {}
+
+State 16: <Next line 170, col 8 to line 170, col 40 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = {}
+/\ net = {}
+/\ outcome = <<"settled", "none">>
+/\ open = {[id |-> 2, w |-> 2]}
+/\ reqNet = {}
+/\ repNet = {[id |-> 2, ok |-> TRUE]}
+/\ avail = 0
+/\ link = "healed"
+/\ tombs = {}
+
+State 17: <Next line 167, col 8 to line 167, col 40 of module SettlementOutbox>
+/\ wOf = <<2, 2>>
+/\ ackNet = {}
+/\ applied = <<1, 0>>
+/\ sender = <<"finished", "gaveup">>
+/\ spent = 0
+/\ outbox = {}
+/\ net = {}
+/\ outcome = <<"settled", "none">>
+/\ open = {[id |-> 2, w |-> 2]}
+/\ reqNet = {}
+/\ repNet = {}
+/\ avail = 0
+/\ link = "healed"
+/\ tombs = {}
+
+State 18: Stuttering
+Finished checking temporal properties in 00s at 2026-12-20 23:16:06
+197176 states generated, 51688 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 21.
+Finished in 02s at (2026-12-20 23:16:06)
+Trace exploration spec path: ./SettlementOutbox_TTrace_1797804964.tla

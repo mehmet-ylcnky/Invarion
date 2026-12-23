@@ -5,7 +5,7 @@ Usage: build_audio.py TRANSCRIPT OUT_DIR PIPER_BIN PIPER_MODEL
 
 The transcript has sections "## Slide N. Title", and text in [square brackets] is an
 on-screen cue, not spoken. Each cue starts a segment: the cue's action runs while the
-text after it is spoken. Each sentence is spoken separately, followed by a short gap.
+text after it is spoken. A cue ending in "(hold N s)" lasts at least N seconds; silence fills the rest. Each sentence is spoken separately, followed by a short gap.
 Writes to OUT_DIR:
   narration.wav   all segments in order
   subtitles.srt   one subtitle per sentence, timed exactly to its audio
@@ -104,7 +104,9 @@ def main():
             if i < len(said) - 1:
                 chunks.append(silence(SENTENCE_GAP_S))
                 used += SENTENCE_GAP_S
-        length = max(used + PAUSE_S, MIN_CUE_S if seg["cue"] else 0.0)
+        # A cue ending in "(hold N s)" lasts at least N s, e.g. to let an animation play out.
+        hold = re.search(r"\(hold (\d+(?:\.\d+)?) s\)", seg["cue"] or "")
+        length = max(used + PAUSE_S, MIN_CUE_S if seg["cue"] else 0.0, float(hold.group(1)) if hold else 0.0)
         chunks.append(silence(length - used))
         cue_index = None
         if seg["cue"]:

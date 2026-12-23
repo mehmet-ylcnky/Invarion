@@ -7,8 +7,8 @@
 //
 // Usage: node record.mjs PRESENTATION_HTML TIMELINE_JSON OUT_DIR   (VIDEO_FPS, default 25)
 //
-// ACTIONS lists, per slide, one action per [cue] in the transcript, in order. If the
-// transcript's cues change, change this list; the script stops on a count mismatch.
+// DECKS lists, per presentation and slide, one action per [cue] in its transcript, in order. If a
+// transcript's cues change, change its list; the script stops on a count mismatch.
 
 import { chromium } from "playwright";
 import { spawn } from "node:child_process";
@@ -48,32 +48,70 @@ const times = (n, f) => Array.from({ length: n }, () => f);
 
 const next = click(".slide.active .nextpt");
 const strat = (id, s) => click(`#${id} button[data-v=${s}]`);
-const ACTIONS = {
-  1: [noop],
-  2: [right, drag("#outTok", [...ramp(1074, 100, 15), ...ramp(100, 2048, 25)], 9000)],
-  3: [right, click("#pPlay"), seq(click("#pMode button[data-v=shared]"), click("#pPlay"))],
-  4: [right, next, next, next, next],
-  5: [right, strat("arSel", "Central"), strat("arSel", "StaticQuota"), strat("arSel", "Hierarchical"), strat("arSel", "Optimistic"), strat("arSel", "all")],
-  6: [right, next, next],
-  7: [right, next, next, next],
-  8: [right, ...times(4, click("#tcNext"))],
-  9: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"),
-    seq(strat("rpStrat", "Optimistic"), click('#rpCase button[data-v="uniform L = 20 ms"]'))],
-  10: [right, drag("#tlT", ramp(0, 900, 91), 25000), click('#tlCase button[data-v="uniform L = 20 ms"]')],
-  11: [right, drag("#lat", [...ramp(20, 1, 10), ...ramp(1, 100, 40), ...ramp(100, 300, 40)], 20000)],
-  12: [right, strat("fsStrat", "StaticQuota"), strat("fsStrat", "Hierarchical")],
-  13: [right],
-  14: [right, select("#swSel", "1"), select("#swSel", "2"), select("#swSel", "6")],
-  15: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=strands]")],
-  16: [right, seq(
-    click('#toCase button[data-v="uniform L = 20 ms"]'),
-    click('#toCase button[data-v="s = 2.25"]'),
-    click('#toCase button[data-v="K = 30"]'),
-    click('#toCase button[data-v="M = 1"]'),
-    click('#toCase button[data-v="skewed L = 20 ms"]'),
-  )],
-  17: [right],
+// Several clicks at the same moment (one cue that changes two controls).
+const clicks = (...sels) => now(async p => { for (const sel of sels) await p.$eval(sel, el => el.click()); });
+// One action list per deck, chosen by the presentation's folder name.
+const DECKS = {
+  "01-central-vs-local-baseline": {
+    1: [noop],
+    2: [right],
+    3: [right, drag("#outTok", [...ramp(1074, 100, 15), ...ramp(100, 2048, 25)], 9000)],
+    4: [right, click("#pPlay"), seq(click("#pMode button[data-v=shared]"), click("#pPlay"))],
+    5: [right, next, next, next, next],
+    6: [right, strat("arSel", "Central"), strat("arSel", "StaticQuota"), strat("arSel", "Hierarchical"), strat("arSel", "Optimistic"), strat("arSel", "all")],
+    7: [right, next, next],
+    8: [right, next, next, next],
+    9: [right, ...times(4, click("#tcNext"))],
+    10: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"),
+      seq(strat("rpStrat", "Optimistic"), click('#rpCase button[data-v="uniform L = 20 ms"]'))],
+    11: [right, drag("#tlT", ramp(0, 900, 91), 25000), click('#tlCase button[data-v="uniform L = 20 ms"]')],
+    12: [right, drag("#lat", [...ramp(20, 1, 10), ...ramp(1, 100, 40), ...ramp(100, 300, 40)], 20000)],
+    13: [right, strat("fsStrat", "StaticQuota"), strat("fsStrat", "Hierarchical")],
+    14: [right],
+    15: [right, select("#swSel", "1"), select("#swSel", "2"), select("#swSel", "6")],
+    16: [right, click("#emSel button[data-v=central50]"), click("#emSel button[data-v=hier]"), click("#emSel button[data-v=hier50]"), click("#emSel button[data-v=strands]")],
+    17: [right, seq(
+      click('#toCase button[data-v="uniform L = 20 ms"]'),
+      click('#toCase button[data-v="s = 2.25"]'),
+      click('#toCase button[data-v="K = 30"]'),
+      click('#toCase button[data-v="M = 1"]'),
+      click('#toCase button[data-v="skewed L = 20 ms"]'),
+    )],
+    18: [right],
+    19: [right],
+  },
+  "02-network-partition": {
+    1: [noop],
+    2: [right],
+    3: [right],
+    4: [right, click("#ptCut")],
+    5: [right, next, next, next],
+    6: [right, next, next],
+    // Every strategy on both cases, each replay in full.
+    7: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic"),
+      clicks('#rpCase button[data-v="quietest cut off"]', "#rpStrat button[data-v=Central]"),
+      strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic")],
+    8: [right, click("#lvMet button[data-v=liveness_spend_cut]")],
+    9: [right],
+    10: [right, click("#hiMet button[data-v=utilization]"), clicks("#hiSide button[data-v=quietest]", "#hiMet button[data-v=liveness_admitted_cut]")],
+    11: [right],
+    12: [right, click("#tcNext"), click("#tcNext"), click("#tcNext"), seq(click("#tcNext"), click("#tcNext"))],
+    13: [right, ...times(16, click("#tbNext"))],
+    14: [right],
+    15: [right, click("#emSel button[data-v=central50]"), click("#emSel button[data-v=hier]"), click("#emSel button[data-v=hier50]"), click("#emSel button[data-v=strands]")],
+    16: [right],
+    17: [right, next, next],
+    18: [right],
+    19: [right],
+    20: [right],
+  },
 };
+const deck = path.basename(path.dirname(path.resolve(html)));
+const ACTIONS = DECKS[deck];
+if (!ACTIONS) {
+  console.error(`no actions for ${deck}; add them to DECKS in record.mjs`);
+  process.exit(2);
+}
 
 // Every cue in the transcript needs exactly one action.
 const cues = {};

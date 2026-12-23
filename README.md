@@ -48,7 +48,7 @@ A central counter is a real contender, not a strawman. LLM calls take seconds an
 | # | Simulation | Question | Status |
 |---|---|---|---|
 | 01 | Central vs local baseline | With no failures, what do central and local enforcement cost and lose? | **done**: [report](docs/simulations/01-central-vs-local-baseline/report.md) |
-| 02 | Network partition | Who can still spend while cut off, and does anyone overspend? | planned |
+| 02 | Network partition | Who can still spend while cut off, and does anyone overspend? | **done**: [report](docs/simulations/02-network-partition/report.md) |
 | 03 | Sub-agent crash and reclaim | Can a crashed agent's budget be reused safely, even if it was only slow? | planned |
 | 04 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
 | 05 | Uncertain outcome | What if a call times out after it actually succeeded? | planned |

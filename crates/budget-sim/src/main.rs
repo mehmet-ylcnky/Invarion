@@ -4,9 +4,13 @@
 //! mean ± 95% CI tables to `summary.md`, chart data to `viz-data.json` and the
 //! event log of one seed to `trace.json` (both for the presentation).
 //!
-//! Usage: cargo run --release -p budget-sim -- [--seeds N] [--out DIR]
+//! With `--study 02` it runs spec 02's partition protocol instead (see `study02.rs`).
+//!
+//! Usage: cargo run --release -p budget-sim -- [--study 01|02] [--seeds N] [--out DIR]
 
-use budget_sim::{Micros, RunResult, Scenario, Strategy, mean_ci95, reference, simulate, simulate_traced};
+mod study02;
+
+use budget_sim::{Micros, RunResult, Scenario, Strategy, Trace, mean_ci95, reference, simulate, simulate_traced};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -30,6 +34,7 @@ const SENSITIVITY_METRICS: [&str; 9] = [
 ];
 
 struct Args {
+    study: u8,
     seeds: u64,
     out: PathBuf,
 }
@@ -42,13 +47,18 @@ struct Case {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args {
-        seeds: 30,
-        out: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/simulations/01-central-vs-local-baseline"),
-    };
+    let mut args = Args { study: 1, seeds: 30, out: PathBuf::new() };
+    let mut out = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--study" => {
+                args.study = match it.next().as_deref() {
+                    Some("1" | "01") => 1,
+                    Some("2" | "02") => 2,
+                    v => return Err(format!("--study: expected 01 or 02, got {v:?}")),
+                }
+            }
             "--seeds" => {
                 let v = it.next().ok_or("--seeds needs a value")?;
                 args.seeds = v.parse().map_err(|_| format!("--seeds: not a number: {v}"))?;
@@ -56,13 +66,15 @@ fn parse_args() -> Result<Args, String> {
                     return Err("--seeds must be at least 1".into());
                 }
             }
-            "--out" => args.out = PathBuf::from(it.next().ok_or("--out needs a value")?),
+            "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a value")?)),
             "-h" | "--help" => {
-                return Err("usage: budget-sim [--seeds N (default 30)] [--out DIR]".into());
+                return Err("usage: budget-sim [--study 01|02 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    let folder = if args.study == 1 { "01-central-vs-local-baseline" } else { "02-network-partition" };
+    args.out = out.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/simulations").join(folder));
     Ok(args)
 }
 
@@ -130,6 +142,16 @@ fn run_case(sc: &Scenario, seeds: u64) -> Vec<Vec<RunResult>> {
     per_strategy
 }
 
+/// Every case, every strategy, every seed: `[case][strategy][seed]`.
+/// One thread per case; results are joined in case order, so output is deterministic.
+/// A safety assertion inside a run panics its thread and fails the whole run here.
+fn run_all(cases: &[Case], seeds: u64) -> Vec<Vec<Vec<RunResult>>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases.iter().map(|c| scope.spawn(move || run_case(&c.sc, seeds))).collect();
+        handles.into_iter().map(|h| h.join().expect("a simulation run failed; see the panic above")).collect()
+    })
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -138,14 +160,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.study == 2 {
+        return study02::main(&args.out, args.seeds);
+    }
     let started = Instant::now();
     let cases = cases();
-    // One thread per case; results are joined in case order, so output is deterministic.
-    // A safety assertion inside a run panics its thread and fails the whole run here.
-    let results: Vec<Vec<Vec<RunResult>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = cases.iter().map(|c| scope.spawn(move || run_case(&c.sc, args.seeds))).collect();
-        handles.into_iter().map(|h| h.join().expect("a simulation run failed; see the panic above")).collect()
-    });
+    let results = run_all(&cases, args.seeds);
     let elapsed = started.elapsed().as_secs_f64();
 
     if let Err(e) = fs::create_dir_all(&args.out) {
@@ -237,22 +257,7 @@ fn summary(cases: &[Case], results: &[Vec<Vec<RunResult>>], seeds: u64, elapsed:
     line(String::new());
     line("| Parameter | Value |".into());
     line("|---|---|".into());
-    let params = [
-        ("Sub-agents K × workers M", format!("{} × {}", p.sub_agents, p.workers_per_sub)),
-        ("Think time, rank r", format!("exponential, mean {} ms · r^s; s = 0 (uniform), 1.5 (skewed); rank 1 = highest demand", p.think_ms)),
-        ("Input tokens", format!("uniform {}–{}", p.input_tokens.0, p.input_tokens.1)),
-        ("Output tokens", format!("uniform {}–{} (max_tokens)", p.min_output_tokens, p.max_tokens)),
-        ("Prices (illustrative)", format!("{} $/M input, {} $/M output", p.price_in, p.price_out)),
-        ("Call duration", format!("{} ms + {} ms · output tokens", p.call_base_ms, p.call_per_output_token_ms)),
-        ("Retry after denial", format!("{} ms, same request", p.retry_ms)),
-        ("Worker ↔ own ledger", format!("{} ms round trip", p.local_rtt_ms)),
-        ("Sub-agent ↔ root (L)", format!("{} ms one-way; sweep {:?} ms", p.root_one_way_ms, LATENCIES_MS)),
-        ("Duration", format!("{} s of simulated time", p.duration_ms / 1_000)),
-        ("Budget B", format!("floor(D · {}/{}), D = spend of an unconstrained reference run of the same seed", p.budget_fraction.0, p.budget_fraction.1)),
-        ("Hierarchical", format!("root keeps {}%, top-up B/({}K) below 2 max worst cases, {} s back-off", p.root_reserve_pct, p.topup_divisor, p.backoff_ms / 1_000)),
-        ("Optimistic", format!("sync every {} ms", p.sync_ms)),
-        ("Seeds", format!("1–{seeds}")),
-    ];
+    let params = default_params(&p, seeds);
     for (k, v) in params {
         line(format!("| {k} | {v} |"));
     }
@@ -262,16 +267,7 @@ fn summary(cases: &[Case], results: &[Vec<Vec<RunResult>>], seeds: u64, elapsed:
     line(String::new());
     line("| Item | Value |".into());
     line("|---|---|".into());
-    let env = [
-        ("budget-sim", env!("CARGO_PKG_VERSION").to_string()),
-        ("Rust", command_output("rustc", &["--version"])),
-        ("Git commit", command_output("git", &["rev-parse", "--short", "HEAD"])),
-        ("CPU", cpu_model()),
-        ("Logical CPUs", std::thread::available_parallelism().map_or("unknown".into(), |n| n.to_string())),
-        ("Memory", memory()),
-        ("OS", format!("{} {}, kernel {}", std::env::consts::OS, std::env::consts::ARCH, read_trimmed("/proc/sys/kernel/osrelease"))),
-        ("Wall time", format!("{elapsed:.1} s for {} cases", cases.len())),
-    ];
+    let env = environment(elapsed, cases.len());
     for (k, v) in env {
         line(format!("| {k} | {v} |"));
     }
@@ -334,6 +330,40 @@ fn summary(cases: &[Case], results: &[Vec<Vec<RunResult>>], seeds: u64, elapsed:
         }
     }
     md
+}
+
+/// Spec 01's default parameters, as rows of the summary's parameter table.
+fn default_params(p: &Scenario, seeds: u64) -> Vec<(&'static str, String)> {
+    vec![
+        ("Sub-agents K × workers M", format!("{} × {}", p.sub_agents, p.workers_per_sub)),
+        ("Think time, rank r", format!("exponential, mean {} ms · r^s; s = 0 (uniform), 1.5 (skewed); rank 1 = highest demand", p.think_ms)),
+        ("Input tokens", format!("uniform {}–{}", p.input_tokens.0, p.input_tokens.1)),
+        ("Output tokens", format!("uniform {}–{} (max_tokens)", p.min_output_tokens, p.max_tokens)),
+        ("Prices (illustrative)", format!("{} $/M input, {} $/M output", p.price_in, p.price_out)),
+        ("Call duration", format!("{} ms + {} ms · output tokens", p.call_base_ms, p.call_per_output_token_ms)),
+        ("Retry after denial", format!("{} ms, same request", p.retry_ms)),
+        ("Worker ↔ own ledger", format!("{} ms round trip", p.local_rtt_ms)),
+        ("Sub-agent ↔ root (L)", format!("{} ms one-way; sweep {:?} ms", p.root_one_way_ms, LATENCIES_MS)),
+        ("Duration", format!("{} s of simulated time", p.duration_ms / 1_000)),
+        ("Budget B", format!("floor(D · {}/{}), D = spend of an unconstrained reference run of the same seed", p.budget_fraction.0, p.budget_fraction.1)),
+        ("Hierarchical", format!("root keeps {}%, top-up B/({}K) below 2 max worst cases, {} s back-off", p.root_reserve_pct, p.topup_divisor, p.backoff_ms / 1_000)),
+        ("Optimistic", format!("sync every {} ms", p.sync_ms)),
+        ("Seeds", format!("1–{seeds}")),
+    ]
+}
+
+/// Software and hardware of this run, as rows of the summary's environment table.
+fn environment(elapsed: f64, cases: usize) -> Vec<(&'static str, String)> {
+    vec![
+        ("budget-sim", env!("CARGO_PKG_VERSION").to_string()),
+        ("Rust", command_output("rustc", &["--version"])),
+        ("Git commit", command_output("git", &["rev-parse", "--short", "HEAD"])),
+        ("CPU", cpu_model()),
+        ("Logical CPUs", std::thread::available_parallelism().map_or("unknown".into(), |n| n.to_string())),
+        ("Memory", memory()),
+        ("OS", format!("{} {}, kernel {}", std::env::consts::OS, std::env::consts::ARCH, read_trimmed("/proc/sys/kernel/osrelease"))),
+        ("Wall time", format!("{elapsed:.1} s for {cases} cases")),
+    ]
 }
 
 fn command_output(cmd: &str, args: &[&str]) -> String {
@@ -486,8 +516,6 @@ const TRACE_SEED: u64 = 1;
 /// calls `[worker, admitted, settled, w, a]`, waits `[worker, start, end, denials, false denials]`,
 /// grants `[sub-agent, time, amount]`. Worker `i` belongs to sub-agent `i / workers_per_sub`.
 fn trace_json(cases: &[Case]) -> String {
-    let ms = |t: Micros| t / 1_000;
-    let rows = |v: Vec<String>| v.join(",");
     let mut out = format!("{{\"seed\":{TRACE_SEED},\"cases\":{{");
     for (ci, c) in cases.iter().filter(|c| DETAILED.contains(&c.label.as_str())).enumerate() {
         let sc = &c.sc;
@@ -510,21 +538,85 @@ fn trace_json(cases: &[Case]) -> String {
             if si > 0 {
                 out.push(',');
             }
-            let calls = t.calls.iter().map(|k| format!("[{},{},{},{},{}]", k.worker, ms(k.admitted), ms(k.settled), k.worst_case, k.actual));
-            let waits = t.waits.iter().map(|w| format!("[{},{},{},{},{}]", w.worker, ms(w.start), ms(w.end), w.denials, w.false_denials));
-            let grants = t.grants.iter().map(|(sub, at, amount)| format!("[{sub},{},{amount}]", ms(*at)));
-            let _ = write!(
-                out,
-                "{}:{{\"initial_avail\":[{}],\"calls\":[{}],\"waits\":[{}],\"grants\":[{}]}}",
-                json_str(&format!("{s:?}")),
-                rows(t.initial_avail.iter().map(|a| a.to_string()).collect()),
-                rows(calls.collect()),
-                rows(waits.collect()),
-                rows(grants.collect())
-            );
+            let _ = write!(out, "{}:{{{}}}", json_str(&format!("{s:?}")), trace_fields(&t));
         }
         out.push_str("}}");
     }
     out.push_str("}}\n");
     out
 }
+
+/// The fields of one strategy's trace object in trace.json (see `trace_json`).
+fn trace_fields(t: &Trace) -> String {
+    let rows = |v: Vec<String>| v.join(",");
+    let calls = t.calls.iter().map(|k| format!("[{},{},{},{},{}]", k.worker, ms(k.admitted), ms(k.settled), k.worst_case, k.actual));
+    let waits = t.waits.iter().map(|w| format!("[{},{},{},{},{}]", w.worker, ms(w.start), ms(w.end), w.denials, w.false_denials));
+    let grants = t.grants.iter().map(|(sub, at, amount)| format!("[{sub},{},{amount}]", ms(*at)));
+    format!(
+        "\"initial_avail\":[{}],\"calls\":[{}],\"waits\":[{}],\"grants\":[{}]",
+        rows(t.initial_avail.iter().map(|a| a.to_string()).collect()),
+        rows(calls.collect()),
+        rows(waits.collect()),
+        rows(grants.collect())
+    )
+}
+
+/// µs to ms, rounded down, for trace.json.
+fn ms(t: Micros) -> Micros {
+    t / 1_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fingerprint of spec 01's results.csv (30 seeds), committed next to Cargo.toml.
+    const FINGERPRINT: &str = "spec01.fingerprint";
+
+    /// FNV-1a, 64 bit: enough to detect any change in a fixed text; not for security.
+    fn fnv1a64(data: &[u8]) -> u64 {
+        data.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    fn fingerprint(csv: &str) -> String {
+        format!("rows {}\nfnv1a64 {:016x}\n", csv.lines().count() - 1, fnv1a64(csv.as_bytes()))
+    }
+
+    /// Spec 02 R1.2, R11.1: spec 01's output must not change. Runs spec 01's whole protocol
+    /// (30 seeds) and compares its results.csv text with the committed fingerprint, and with
+    /// the local results.csv when it is there (that file is not published).
+    ///
+    /// Slow in a debug build, so it is ignored by default. Run it in release:
+    ///   cargo test --release -p budget-sim spec01_results_are_unchanged -- --ignored
+    /// With UPDATE_SPEC01_FINGERPRINT=1 it writes the fingerprint instead, and only if the local
+    /// results.csv exists and matches, so the fingerprint is anchored to spec 01's published run.
+    #[test]
+    #[ignore = "runs spec 01's full protocol; run in release with --ignored"]
+    fn spec01_results_are_unchanged() {
+        let cases = cases();
+        let csv = csv(&cases, &run_all(&cases, 30));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let local = dir.join("../../docs/simulations/01-central-vs-local-baseline/results.csv");
+        let local = fs::read_to_string(&local).ok();
+        if let Some(local) = &local {
+            assert!(*local == csv, "results differ from the local spec 01 results.csv");
+        }
+        let path = dir.join(FINGERPRINT);
+        if std::env::var_os("UPDATE_SPEC01_FINGERPRINT").is_some() {
+            assert!(local.is_some(), "refusing to write the fingerprint without the local results.csv to check against");
+            fs::write(&path, fingerprint(&csv)).expect("cannot write the fingerprint");
+            return;
+        }
+        let expected = fs::read_to_string(&path).expect("no spec01.fingerprint; see this test's comment");
+        assert_eq!(fingerprint(&csv), expected, "spec 01's results changed");
+    }
+
+    #[test]
+    fn fingerprint_detects_a_one_byte_change() {
+        let a = "h\n1,2\n";
+        assert_eq!(fingerprint(a), fingerprint(a));
+        assert_ne!(fingerprint(a), fingerprint("h\n1,3\n"));
+        assert!(fingerprint(a).starts_with("rows 1\n"));
+    }
+}
+

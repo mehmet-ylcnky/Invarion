@@ -165,12 +165,13 @@ All runs used AWS Emulator 1.0.1302 on loopback, with authentication and telemet
 | Converse under a reservation (8 checks) | Input tokens within the UTF-8 byte bound; `max_tokens = 5` gives 5 output tokens; a denial sends nothing; a failed call settles at `w`; calls sent = reservations |
 | Central, 3 × 3 concurrent workers, B = 30,000 µ$ | 47 calls, utilization 0.973, 813 µ$ left (less than one call) |
 | Hierarchical, same workers | 44 calls, utilization 0.911; 6 top-ups, each sent twice and applied once |
+| Central and Hierarchical, the simulation's team of 10 × 5 workers | the same checks hold: 266 calls at 0.995, and 250 calls at 0.935 with 20 top-ups each applied once |
 | Strands budget plugin (6 checks) | Settles at the response usage, at the partial usage of a call cut at `max_tokens`, or at `w` after a failure or a bound violation; a denial sends no request |
 | Strands orchestrator + 3 sub-agents as tools | 30 rounds; model calls sent = reservations for every agent (59, 14, 14, 14); no call after a first denial; each ledger within its budget |
 
 The budget plugin is a pair of Strands hooks. The hook before a model call reserves the worst case and fails the call on denial. The hook after the call settles. It runs inside the agent process, so it is a client of the ledger, not the authority: the DynamoDB ledger is. An agent that skips the plugin and holds provider credentials can still call the model. Enforcing that requires a gateway that holds the credentials, which this study does not build. In the Strands test the sub-agents used the Strands Bedrock provider against the emulator. The orchestrator used Strands' scripted mock model, because the emulator's stub text cannot decide to call a tool; its calls still went through its own plugin and ledger.
 
-The emulator checks the API path and the atomicity of the ledger operations. It says nothing about performance or real token counts.
+The emulator checks the API path and the atomicity of the ledger operations. It says nothing about performance or real token counts. Its tests check protocol properties, which a few agents are enough to break, so the 3 × 3 team covers them; the 10 × 5 runs confirm them at the simulation's team size. Utilization and fairness come from the simulation, and each emulator test is one run.
 
 A deployed harness shows why the reservation matters. Agensh (Microsoft, commit `b1b4a11`) has such a gateway: one proxy holds the provider credential and enforces an optional team token budget. It refuses a call only when the tokens of finished calls have reached the limit, and charges each call when it ends, without a reservation. That is Central with a deposit of 0, the rule this study's negative control shows can break the bound: every call in flight when the limit is reached still runs and is charged. Simulation 08 measures the size of that overshoot (`docs/research/01-literature-notes.md`).
 
@@ -184,6 +185,7 @@ A deployed harness shows why the reservation matters. Agensh (Microsoft, commit 
 - **Post-hoc metrics.** The refined fairness, starvation and message metrics were added after the dry run; they have no pre-registered expectations.
 - **Cost equals bill only if the price list matches the provider's.** The ledger computes cost from reported usage; this is an assumption, not a result.
 - **Emulator token usage is synthetic,** and the Strands orchestrator was scripted.
+- **Emulator teams are small and each test ran once.** The emulator tests show correctness, not scale. A write that loses to a concurrent DynamoDB transaction on the same item is retried by the ledger, but the emulator produced no such conflict, so that path is untested.
 
 ## 8. Reproduce
 
