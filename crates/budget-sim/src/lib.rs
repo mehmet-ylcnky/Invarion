@@ -633,6 +633,8 @@ pub fn paired_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static str, f
     vec![
         ("liveness_admitted_cut", ratio(run.window_admitted[0] as f64, base.window_admitted[0] as f64)),
         ("liveness_spend_cut", ratio(run.window_spent[0] as f64, base.window_spent[0] as f64)),
+        ("liveness_admitted_root", ratio(run.window_admitted[1] as f64, base.window_admitted[1] as f64)),
+        ("liveness_spend_root", ratio(run.window_spent[1] as f64, base.window_spent[1] as f64)),
         ("overshoot_partition_usd", extra / 1e6),
         ("overshoot_partition_max_calls", extra / run.max_worst_case as f64),
         ("utilization_change", metric(run, "utilization") - metric(base, "utilization")),

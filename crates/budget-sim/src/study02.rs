@@ -21,9 +21,10 @@ struct Run {
 }
 
 /// Metrics in the summary's per-group tables; the CSV has all of them.
-const KEY_METRICS: [&str; 14] = [
+const KEY_METRICS: [&str; 15] = [
     "liveness_admitted_cut",
     "liveness_spend_cut",
+    "liveness_admitted_root",
     "window_spend_share_of_avail_cut",
     "unavailable_rate_attempts_cut",
     "unavailable_rate_requests_cut",
