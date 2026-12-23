@@ -1,6 +1,6 @@
 # Spec 02: expected vs actual results (task C2)
 
-Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit 7526891. Values are mean ± 95% Student's t half-width. Every run is compared with the same scenario and seed without the partition ("paired run"). Expectations are design section 5. E12 is from Phase A (`formal/02-partition/README.md`); E13 comes after Phase D.
+Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit 7526891. Values are mean ± 95% Student's t half-width. Every run is compared with the same scenario and seed without the partition ("paired run"). Expectations are design section 5. E12 is from Phase A (`formal/02-partition/README.md`), E13 from Phase D (`emulator-notes.md`).
 
 ## Summary
 
@@ -18,7 +18,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit 7526
 | E10 | Central held money | **Confirmed** |
 | E11 | Timeout sweep | **Partly refuted** |
 | E12 | TLC | **Confirmed** (Phase A) |
-| E13 | Emulator | pending (Phase D) |
+| E13 | Emulator | **Confirmed** (Phase D) |
 
 ## Evidence
 
@@ -36,7 +36,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit 7526
 | E10 | **Confirmed** | Central, base-busy: peak held $0.28 ± 0.03 (2.7% of B; expected ≈ $0.27, 2.6%), all of it from settlements of calls in flight at the cut. There are no lost-reply reservations (0 in every seed): a reply is lost only when the cut starts in the 20 ms after the root decides. Everything is settled 0.74 ± 0.08 s after heal (expected ≤ ≈ 2 s). |
 | E11 | **Partly refuted** | A 0.5 s timeout gives the same liveness (0) and recovery (0.30 s against 0.28 s) as 2 s, but 27% more unavailability denials (732 against 577), because each retry cycle is 5.5 s instead of 7 s (7 / 5.5 = 1.27). A 10 s timeout cuts the denials to 273, 47% of the 2 s count. That matches the cycle arithmetic, 7 s / 15 s = 0.47, not "about a third". Recovery becomes 1.2 ± 0.3 s on average, at most 3.7 s, not "up to 10 s" longer: after heal a worker is usually already waiting out its 5 s retry delay, or its pending request is answered at once. |
 | E12 | **Confirmed** | See `formal/02-partition/README.md`. Spec 01's four configurations give identical results. `OptimisticBudget` violates `GlobalBudgetSafety` with and without a cut. The smallest overshoot bound is 2 without a cut and 4 (= B) with one. The corrected `CutBound` holds (303,838 states). The outbox model satisfies safety and liveness (50,576 states), and without tombstones liveness fails. |
-| E13 | pending | Phase D. |
+| E13 | **Confirmed** | See `emulator-notes.md`. Every check of design 3.5 passes on the emulator. Central: no Converse call from the cut-off side while cut; the 3 settlements made while cut were applied once after heal; a second flush applied nothing and left the ledgers unchanged. Hierarchical: the cut-off sub-agent spent only its own ledger, and its top-ups were blocked unsent, then resumed after heal, each applied once although sent twice. Both: Σ spent + Σ reserved ≤ B, conservation, and model calls sent = successful reservations. Strands (R8.4): the cut-off sub-agent kept working, was denied instead of overspending, topped up again after heal, and the run ended with no overshoot. Not covered by the emulator: a request that reaches the root but whose reply is lost, because client-side injection never sends a blocked request. |
 
 ## Findings not covered by an expectation
 
