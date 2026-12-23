@@ -34,4 +34,6 @@ Output, in `docs/simulations/<sim>/video/` (not committed): `<sim>.mp4` with bur
 
 ## Editing the narration
 
-Text in `[square brackets]` in `transcript.md` is an on-screen cue. `record.mjs` has one action per cue, slide by slide, in `ACTIONS`; after adding or removing a cue, change that list. The script stops if the counts differ.
+Text in `[square brackets]` in `transcript.md` is an on-screen cue. `record.mjs` has one action per cue, slide by slide, in `DECKS`, one list per simulation folder; after adding or removing a cue, change that list. The script stops if the counts differ.
+
+For spec 02: `docs/simulations/02-network-partition/build-presentation.sh` and `tools/video/make_video.sh 02-network-partition`.
