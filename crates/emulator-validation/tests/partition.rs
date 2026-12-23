@@ -1,7 +1,9 @@
-//! Spec 02 Phase D: keyed settlement on the DynamoDB ledger (D1).
+//! Spec 02 Phase D: keyed settlement on the DynamoDB ledger (D1), and the partition fault
+//! layer with its outbox (D2).
 //! Run: cargo test -p emulator-validation --test partition
 
 use emulator_validation::ledger::{Balance, Ledgers, Released, Reservation, Settled, res_key, tomb_key};
+use emulator_validation::partition::{Flushed, Outbox, Partition, PartitionedLedger, Pending, is_timeout};
 use emulator_validation::{Checks, Emulator, sdk_config, setup};
 use std::process::ExitCode;
 
@@ -16,7 +18,11 @@ fn main() -> ExitCode {
         }
     };
     println!("emulator at {}, table {}", emu.endpoint, emu.table());
-    let checks = rt.block_on(d1(&emu));
+    let checks = rt.block_on(async {
+        let mut c = d1(&emu).await;
+        d2(&emu, &mut c).await;
+        c
+    });
     drop(emu);
     checks.exit_code("partition")
 }
@@ -125,4 +131,43 @@ async fn d1(emu: &Emulator) -> Checks {
         R::Ok("all() returns only root".into())
     }.await);
     c
+}
+
+/// D2: a call in flight when the cut starts settles through the outbox after heal, once.
+async fn d2(emu: &Emulator, c: &mut Checks) {
+    let client = aws_sdk_dynamodb::Client::new(&sdk_config(emu).await);
+    let l = match Ledgers::create(client, &format!("{}-d2", emu.table())).await {
+        Ok(l) => l,
+        Err(e) => return c.check("D2 create table", Err(e)),
+    };
+    let p = Partition::new(2);
+    let (cut, other) = (PartitionedLedger::new(l.clone(), p.clone(), 0, "root"), PartitionedLedger::new(l.clone(), p.clone(), 1, "root"));
+    let outbox = Outbox::default();
+    c.check("D2 cut, queue, heal, flush, re-send", async {
+        l.open("root", 1_000).await?;
+        l.open("sub-0", 100).await?;
+        is(cut.reserve_keyed("root", "x", 200).await?, Reservation::Admitted, "reserve before the cut")?;
+        p.cut(0);
+        // The call ends while cut: its settlement times out and waits in the outbox. An attempt
+        // whose request timed out is released through the outbox too.
+        let settle = cut.settle_keyed("root", "x", 200, 120).await;
+        is(settle.as_ref().is_err_and(|e| is_timeout(e)), true, "settle while cut")?;
+        outbox.push(Pending::Settle { pk: "root".into(), id: "x".into(), w: 200, a: 120 });
+        outbox.push(Pending::Release { pk: "root".into(), id: "y".into(), w: 50 });
+        is(cut.reserve("sub-0", 30).await?, Reservation::Admitted, "own ledger while cut")?;
+        is(other.reserve_keyed("root", "z", 10).await?, Reservation::Admitted, "other sub-agent while cut")?;
+        is(outbox.flush(&cut).await?, Flushed { kept: 2, ..Flushed::default() }, "flush while cut")?;
+        want(l.balance("root").await?, (790, 210, 0), "root while cut")?;
+        p.heal(0);
+        let copy = outbox.entries();
+        is(outbox.flush(&cut).await?, Flushed { applied: 1, tombstoned: 1, ..Flushed::default() }, "flush after heal")?;
+        is(outbox.is_empty(), true, "outbox empty")?;
+        // A lost acknowledgement: the same entries are sent again and apply nothing.
+        copy.into_iter().for_each(|e| outbox.push(e));
+        is(outbox.flush(&cut).await?, Flushed { already_applied: 1, tombstoned: 1, ..Flushed::default() }, "second flush")?;
+        is(l.reserve_keyed("root", "y", 50).await?, Reservation::Denied, "the released id's late request")?;
+        other.release_keyed("root", "z", 10).await?;
+        let blocked = cut.blocked();
+        want(l.balance("root").await?, (880, 0, 120), "root").map(|s| format!("{s}; {blocked} operations blocked, none sent"))
+    }.await);
 }

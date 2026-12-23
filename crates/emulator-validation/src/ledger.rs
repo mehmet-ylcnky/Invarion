@@ -142,6 +142,11 @@ impl Ledgers {
         Err(format!("table {table} not ACTIVE after 30 s"))
     }
 
+    /// A handle on an existing table; sends nothing.
+    pub fn new(client: Client, table: &str) -> Self {
+        Self { client, table: table.to_string() }
+    }
+
     pub fn table(&self) -> &str {
         &self.table
     }
