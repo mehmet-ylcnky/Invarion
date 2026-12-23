@@ -96,7 +96,7 @@ const DECKS = {
     10: [right, click("#hiMet button[data-v=utilization]"), clicks("#hiSide button[data-v=quietest]", "#hiMet button[data-v=liveness_admitted_cut]")],
     11: [right],
     12: [right, click("#tcNext"), click("#tcNext"), click("#tcNext"), seq(click("#tcNext"), click("#tcNext"))],
-    13: [right, seq(...times(14, click("#tbNext"))), seq(click("#tbNext"), click("#tbNext"))],
+    13: [right, ...times(16, click("#tbNext"))],
     14: [right],
     15: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=strands]")],
     16: [right],
