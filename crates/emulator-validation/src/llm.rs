@@ -83,41 +83,18 @@ impl Llm {
         if ledgers.reserve(pk, w).await? == Reservation::Denied {
             return Ok(Outcome::Denied { w });
         }
-        let message = match Message::builder()
-            .role(ConversationRole::User)
-            .content(ContentBlock::Text(prompt.to_string()))
-            .build()
-        {
-            Ok(m) => m,
+        let (input_tokens, output_tokens, stop_reason) = match self.converse(system, prompt, max_tokens).await {
+            Ok(Sent::Reply { input_tokens, output_tokens, stop_reason }) => (input_tokens, output_tokens, stop_reason),
+            Ok(Sent::Failed(error)) => {
+                ledgers.settle(pk, w, w).await?;
+                return Ok(Outcome::Failed { w, error });
+            }
             Err(e) => {
                 // Nothing was sent: release the whole reservation.
                 ledgers.release(pk, w).await?;
-                return Err(format!("cannot build the request: {e}"));
+                return Err(e);
             }
         };
-        let mut request = self
-            .client
-            .converse()
-            .model_id(&self.model_id)
-            .messages(message)
-            .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens as i32).build());
-        if let Some(s) = system {
-            request = request.system(SystemContentBlock::Text(s.to_string()));
-        }
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        let response = match request.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                ledgers.settle(pk, w, w).await?;
-                return Ok(Outcome::Failed { w, error: err(e) });
-            }
-        };
-        let Some(usage) = response.usage() else {
-            ledgers.settle(pk, w, w).await?;
-            return Ok(Outcome::Failed { w, error: "response has no token usage".into() });
-        };
-        let input_tokens = usage.input_tokens().max(0) as u64;
-        let output_tokens = usage.output_tokens().max(0) as u64;
         let a = cost(input_tokens, output_tokens);
         if input_tokens > input_bound || output_tokens > max_tokens || a > w {
             ledgers.settle(pk, w, w).await?;
@@ -130,9 +107,48 @@ impl Llm {
             input_tokens,
             output_tokens,
             input_bound,
+            stop_reason,
+        })
+    }
+
+    /// Sends one Converse request (counted in `calls_sent`). `Err` means nothing was sent;
+    /// `Sent::Failed` means the request may have been sent, so its cost is unknown.
+    pub async fn converse(&self, system: Option<&str>, prompt: &str, max_tokens: u64) -> Result<Sent, String> {
+        let message = Message::builder()
+            .role(ConversationRole::User)
+            .content(ContentBlock::Text(prompt.to_string()))
+            .build()
+            .map_err(|e| format!("cannot build the request: {e}"))?;
+        let mut request = self
+            .client
+            .converse()
+            .model_id(&self.model_id)
+            .messages(message)
+            .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens as i32).build());
+        if let Some(s) = system {
+            request = request.system(SystemContentBlock::Text(s.to_string()));
+        }
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => return Ok(Sent::Failed(err(e))),
+        };
+        let Some(usage) = response.usage() else {
+            return Ok(Sent::Failed("response has no token usage".into()));
+        };
+        Ok(Sent::Reply {
+            input_tokens: usage.input_tokens().max(0) as u64,
+            output_tokens: usage.output_tokens().max(0) as u64,
             stop_reason: response.stop_reason().as_str().to_string(),
         })
     }
+}
+
+/// What one Converse request returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Reply { input_tokens: u64, output_tokens: u64, stop_reason: String },
+    Failed(String),
 }
 
 #[cfg(test)]
