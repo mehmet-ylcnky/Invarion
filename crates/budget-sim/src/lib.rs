@@ -493,6 +493,19 @@ pub enum MsgKind {
 
 impl MsgKind {
     pub const COUNT: usize = 10;
+    /// In index order (`kind as usize`).
+    pub const ALL: [MsgKind; Self::COUNT] = [
+        Self::AdmissionRequest,
+        Self::AdmissionReply,
+        Self::Settlement,
+        Self::TopUpRequest,
+        Self::Grant,
+        Self::SyncReport,
+        Self::SyncReply,
+        Self::OutboxBatch,
+        Self::OutboxAck,
+        Self::GrantAck,
+    ];
 }
 
 /// Spec 02 R3.5, R3.6: a Central settlement or release waiting for the root's acknowledgement.
@@ -535,6 +548,19 @@ pub struct Trace {
     pub grants: Vec<(usize, Micros, Money)>,
     /// `avail` of every ledger at time 0; index 0 is the root.
     pub initial_avail: Vec<Money>,
+    /// Spec 02: every message lost on a cut link: (time, kind, sub-agent).
+    pub lost: Vec<(Micros, MsgKind, usize)>,
+    /// Spec 02, Central: outbox entries when the root applies them (first time only).
+    pub outbox: Vec<TraceOutbox>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceOutbox {
+    pub sub: usize,
+    /// A release (true) or a settlement (false).
+    pub release: bool,
+    pub queued: Micros,
+    pub applied: Micros,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,6 +581,63 @@ pub struct TraceWait {
     pub end: Micros,
     pub denials: u32,
     pub false_denials: u32,
+}
+
+impl RunResult {
+    /// Spec 02 R5 metrics of this run alone; `_cut` is the window's cut-off side, `_root` the
+    /// rest. Money in $, time in s. NaN when a time is undefined (never cleared, never recovered).
+    pub fn partition_metrics(&self) -> Vec<(&'static str, f64)> {
+        let ratio = |a: f64, b: f64| if b == 0.0 { 0.0 } else { a / b };
+        let usd = |m: Money| m as f64 / 1e6;
+        let secs = |t: Option<Micros>| t.map_or(f64::NAN, |t| t as f64 / 1e6);
+        let rate = |n: [u64; 2], d: [u64; 2], i: usize| ratio(n[i] as f64, d[i] as f64);
+        vec![
+            ("window_admitted_cut", self.window_admitted[0] as f64),
+            ("window_admitted_root", self.window_admitted[1] as f64),
+            ("window_spent_usd_cut", usd(self.window_spent[0])),
+            ("window_spent_usd_root", usd(self.window_spent[1])),
+            ("avail_at_start_usd_cut", usd(self.avail_at_start[0])),
+            ("avail_at_start_usd_root", usd(self.avail_at_start[1])),
+            // R5.3; 0 when the side held nothing at the start (Central).
+            ("window_spend_share_of_avail_cut", ratio(self.window_spent[0] as f64, self.avail_at_start[0] as f64)),
+            ("unavailable_rate_attempts_cut", rate(self.side_unavailable, self.side_attempts, 0)),
+            ("unavailable_rate_attempts_root", rate(self.side_unavailable, self.side_attempts, 1)),
+            ("unavailable_rate_requests_cut", rate(self.side_requests_unavailable, self.side_requests, 0)),
+            ("unavailable_rate_requests_root", rate(self.side_requests_unavailable, self.side_requests, 1)),
+            ("unavailable", self.unavailable as f64),
+            ("peak_held_usd", usd(self.peak_held)),
+            ("held_drain_s", secs(self.held_drain)),
+            ("recovery_s", secs(self.recovery)),
+            ("lost_messages", self.lost_messages() as f64),
+            ("outbox_sent", self.outbox_sent as f64),
+            ("grants_resent", self.grants_resent as f64),
+            ("acks_sent", self.acks_sent as f64),
+            ("orphaned_reservations", self.orphaned_reservations as f64),
+            ("admission_timeouts", self.admission_timeouts as f64),
+            ("topup_timeouts", self.topup_timeouts as f64),
+            ("undrained_after_heal", self.undrained_after_heal as f64),
+            ("held_at_end_usd", usd(self.held_at_end)),
+            ("outbox_left", self.outbox_left as f64),
+            ("in_flight_at_end_usd", usd(self.in_flight_at_end)),
+            ("overshoot_at_s", secs(self.overshoot_at)),
+        ]
+    }
+}
+
+/// Spec 02 R5.1, R5.6, R5.7: a partition run against `base`, the same scenario and seed
+/// without the partition (`Scenario::without_partitions`).
+pub fn paired_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static str, f64)> {
+    let ratio = |a: f64, b: f64| if b == 0.0 { f64::NAN } else { a / b };
+    let metric = |r: &RunResult, name: &str| r.metrics().into_iter().find(|(n, _)| *n == name).map_or(f64::NAN, |(_, v)| v);
+    let extra = (run.overshoot - base.overshoot) as f64;
+    vec![
+        ("liveness_admitted_cut", ratio(run.window_admitted[0] as f64, base.window_admitted[0] as f64)),
+        ("liveness_spend_cut", ratio(run.window_spent[0] as f64, base.window_spent[0] as f64)),
+        ("overshoot_partition_usd", extra / 1e6),
+        ("overshoot_partition_max_calls", extra / run.max_worst_case as f64),
+        ("utilization_change", metric(run, "utilization") - metric(base, "utilization")),
+        ("fairness_shortfall_change_usd", (run.fairness_shortfall - base.fairness_shortfall) as f64 / 1e6),
+    ]
 }
 
 /// Runs the unconstrained reference for `seed` and derives B (R2.4).
@@ -1172,11 +1255,19 @@ impl<'a> Sim<'a> {
         if self.sc.link_up(sub, self.now) {
             return true;
         }
-        self.out.lost[kind as usize] += 1;
+        self.note_lost(sub, kind, self.now);
         if counted_at_send {
             self.out.root_messages -= 1;
         }
         false
+    }
+
+    /// Counts a message lost on the cut link of `sub` at time `at`.
+    fn note_lost(&mut self, sub: usize, kind: MsgKind, at: Micros) {
+        self.out.lost[kind as usize] += 1;
+        if let Some(t) = &mut self.trace {
+            t.lost.push((at, kind, sub));
+        }
     }
 
     /// Spec 02 R3.5: puts an entry in a sub-agent's outbox and starts its retry timer. The first
@@ -1315,7 +1406,7 @@ impl<'a> Sim<'a> {
                     }
                     if !self.sc.link_up(sub, now + back) {
                         self.out.root_messages += 1; // the request
-                        self.out.lost[MsgKind::AdmissionReply as usize] += 1;
+                        self.note_lost(sub, MsgKind::AdmissionReply, now + back);
                         if !self.tombs.contains(&id) && self.admits(ledger, sub, req.worst_case) {
                             // Reserved at the root, but the call never runs: the worker's release
                             // (sent when its timer fires) frees it.
@@ -1630,12 +1721,14 @@ impl<'a> Sim<'a> {
 
     /// R3.6: applies an outbox entry at the root at most once per id (acknowledged either way).
     fn apply_outbox_entry(&mut self, sub: usize, entry: OutboxEntry) {
-        match entry.kind {
+        let first = match entry.kind {
             OutboxKind::Settle { worst_case, actual } => {
-                if self.applied_ids.insert(entry.id) {
+                let first = self.applied_ids.insert(entry.id);
+                if first {
                     self.apply_settlement(ROOT, sub, worst_case, actual);
                     self.unhold(worst_case);
                 }
+                first
             }
             OutboxKind::Release => {
                 if let Some(w) = self.orphans.remove(&entry.id) {
@@ -1644,11 +1737,16 @@ impl<'a> Sim<'a> {
                     l.avail += w;
                     self.applied_ids.insert(entry.id);
                     self.unhold(w);
-                } else if !self.applied_ids.contains(&entry.id) {
+                    true
+                } else {
                     // Never reserved (its request or a denial's reply was lost): remember it.
-                    self.tombs.insert(entry.id);
+                    !self.applied_ids.contains(&entry.id) && self.tombs.insert(entry.id)
                 }
             }
+        };
+        if first && let Some(t) = &mut self.trace {
+            let release = entry.kind == OutboxKind::Release;
+            t.outbox.push(TraceOutbox { sub, release, queued: entry.queued, applied: self.now });
         }
     }
 }
@@ -2436,6 +2534,42 @@ mod tests {
                     assert!(out.side_unavailable[0] > 0 && out.side_unavailable[1] == 0, "{what}");
                     assert!(out.peak_held > 0, "{what}");
                 }
+            }
+        }
+    }
+
+    // ---- spec 02, B8 -------------------------------------------------------
+
+    /// R5.1, R5.6, R5.7 by hand.
+    #[test]
+    fn paired_metrics_by_hand() {
+        let sc = two_subs().with_partition(cut(&[1], 10, 20));
+        let r = reference(&sc, 1);
+        let mut base = simulate(&sc.without_partitions(), Strategy::Optimistic, 1, &r);
+        let mut run = base.clone();
+        (base.window_admitted, base.window_spent, base.overshoot, base.fairness_shortfall) = ([4, 9], [80_000, 1], 10_000, 5_000);
+        (run.window_admitted, run.window_spent, run.overshoot, run.fairness_shortfall) = ([1, 9], [20_000, 1], 10_000 + run.max_worst_case, 2_000);
+        let m: BTreeMap<_, _> = paired_metrics(&run, &base).into_iter().collect();
+        assert_eq!((m["liveness_admitted_cut"], m["liveness_spend_cut"]), (0.25, 0.25));
+        assert_eq!((m["overshoot_partition_max_calls"], m["fairness_shortfall_change_usd"]), (1.0, -0.003));
+        assert_eq!(m["utilization_change"], 0.0);
+        base.window_admitted[0] = 0;
+        assert!(paired_metrics(&run, &base)[0].1.is_nan(), "no baseline: undefined, not 0");
+    }
+
+    /// R6.5: the trace holds every lost message and every applied outbox entry once.
+    #[test]
+    fn trace_records_lost_messages_and_outbox_entries() {
+        let sc = partition_protocol()[0].sc.clone();
+        for (st, seed) in [Strategy::Central, Strategy::Hierarchical, Strategy::Optimistic].into_iter().flat_map(|st| (1..=5).map(move |s| (st, s))) {
+            let (out, t) = simulate_traced(&sc, st, seed, &reference(&sc, seed));
+            assert_eq!(t.lost.len() as u64, out.lost_messages(), "{st:?}");
+            assert!(t.lost.iter().all(|(at, _, sub)| !sc.link_up(*sub, *at)), "{st:?}");
+            if st == Strategy::Central {
+                assert!(!t.outbox.is_empty() && t.outbox.iter().all(|e| e.queued <= e.applied));
+                assert!(t.outbox.iter().any(|e| !e.release) && t.outbox.iter().any(|e| e.release));
+            } else {
+                assert!(t.outbox.is_empty(), "{st:?}");
             }
         }
     }
