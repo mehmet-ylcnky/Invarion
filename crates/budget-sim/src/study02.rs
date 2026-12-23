@@ -318,7 +318,7 @@ fn viz(cases: &[PartitionCase], results: &[Vec<Vec<Run>>], seeds: u64) -> String
 
 /// Event log of seed `TRACE_SEED`, all strategies, of the traced cases (R6.5). Spec 01's
 /// records plus partitions `[[ranks], start, end or null]`, lost messages `[time, kind, sub-agent]`
-/// (kind indexes `lost_kinds`) and outbox entries `[sub-agent, release 0/1, queued, applied]`.
+/// (kind indexes `lost_kinds`) and outbox entries `[sub-agent, release 0/1, queued, applied, held µ$]`.
 /// Times in ms, money in µ$.
 fn trace_json(cases: &[PartitionCase]) -> String {
     let kinds: Vec<String> = MsgKind::ALL.iter().map(|k| json_str(&format!("{k:?}"))).collect();
@@ -355,7 +355,7 @@ fn trace_json(cases: &[PartitionCase]) -> String {
             }
             let lost: Vec<String> = t.lost.iter().map(|(at, kind, sub)| format!("[{},{},{sub}]", ms(*at), *kind as usize)).collect();
             let outbox: Vec<String> =
-                t.outbox.iter().map(|e| format!("[{},{},{},{}]", e.sub, u8::from(e.release), ms(e.queued), ms(e.applied))).collect();
+                t.outbox.iter().map(|e| format!("[{},{},{},{},{}]", e.sub, u8::from(e.release), ms(e.queued), ms(e.applied), e.held)).collect();
             let _ = write!(
                 out,
                 "{}:{{{},\"lost\":[{}],\"outbox\":[{}]}}",

@@ -561,6 +561,8 @@ pub struct TraceOutbox {
     pub release: bool,
     pub queued: Micros,
     pub applied: Micros,
+    /// Money the root held for it until it was applied (0 for a tombstoned release).
+    pub held: Money,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1723,14 +1725,14 @@ impl<'a> Sim<'a> {
 
     /// R3.6: applies an outbox entry at the root at most once per id (acknowledged either way).
     fn apply_outbox_entry(&mut self, sub: usize, entry: OutboxEntry) {
-        let first = match entry.kind {
+        let (first, held) = match entry.kind {
             OutboxKind::Settle { worst_case, actual } => {
                 let first = self.applied_ids.insert(entry.id);
                 if first {
                     self.apply_settlement(ROOT, sub, worst_case, actual);
                     self.unhold(worst_case);
                 }
-                first
+                (first, worst_case)
             }
             OutboxKind::Release => {
                 if let Some(w) = self.orphans.remove(&entry.id) {
@@ -1739,16 +1741,16 @@ impl<'a> Sim<'a> {
                     l.avail += w;
                     self.applied_ids.insert(entry.id);
                     self.unhold(w);
-                    true
+                    (true, w)
                 } else {
                     // Never reserved (its request or a denial's reply was lost): remember it.
-                    !self.applied_ids.contains(&entry.id) && self.tombs.insert(entry.id)
+                    (!self.applied_ids.contains(&entry.id) && self.tombs.insert(entry.id), 0)
                 }
             }
         };
         if first && let Some(t) = &mut self.trace {
             let release = entry.kind == OutboxKind::Release;
-            t.outbox.push(TraceOutbox { sub, release, queued: entry.queued, applied: self.now });
+            t.outbox.push(TraceOutbox { sub, release, queued: entry.queued, applied: self.now, held });
         }
     }
 }
