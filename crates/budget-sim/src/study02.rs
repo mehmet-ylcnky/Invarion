@@ -63,6 +63,17 @@ fn run_case(sc: &Scenario, seeds: u64) -> Vec<Vec<Run>> {
     per_strategy
 }
 
+/// The results.csv text of the whole protocol with `seeds` seeds (for the guard test in main.rs).
+#[cfg(test)]
+pub fn results_csv(seeds: u64) -> String {
+    let cases = partition_protocol();
+    let results: Vec<Vec<Vec<Run>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cases.iter().map(|c| scope.spawn(move || run_case(&c.sc, seeds))).collect();
+        handles.into_iter().map(|h| h.join().expect("a simulation run failed")).collect()
+    });
+    csv(&cases, &results)
+}
+
 pub fn main(out: &Path, seeds: u64) -> ExitCode {
     let started = Instant::now();
     let cases = partition_protocol();

@@ -611,6 +611,30 @@ mod tests {
         assert_eq!(fingerprint(&csv), expected, "spec 01's results changed");
     }
 
+    /// Spec 03 R1.2: spec 02's output must not change either. Same scheme as spec 01's guard,
+    /// over `--study 02`'s results.csv (30 seeds):
+    ///   cargo test --release -p budget-sim spec02_results_are_unchanged -- --ignored
+    /// With UPDATE_SPEC02_FINGERPRINT=1 it writes spec02.fingerprint, only if the local
+    /// results.csv exists and matches.
+    #[test]
+    #[ignore = "runs spec 02's full protocol; run in release with --ignored"]
+    fn spec02_results_are_unchanged() {
+        let csv = study02::results_csv(30);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let local = fs::read_to_string(dir.join("../../docs/simulations/02-network-partition/results.csv")).ok();
+        if let Some(local) = &local {
+            assert!(*local == csv, "results differ from the local spec 02 results.csv");
+        }
+        let path = dir.join("spec02.fingerprint");
+        if std::env::var_os("UPDATE_SPEC02_FINGERPRINT").is_some() {
+            assert!(local.is_some(), "refusing to write the fingerprint without the local results.csv to check against");
+            fs::write(&path, fingerprint(&csv)).expect("cannot write the fingerprint");
+            return;
+        }
+        let expected = fs::read_to_string(&path).expect("no spec02.fingerprint; see this test's comment");
+        assert_eq!(fingerprint(&csv), expected, "spec 02's results changed");
+    }
+
     #[test]
     fn fingerprint_detects_a_one_byte_change() {
         let a = "h\n1,2\n";
