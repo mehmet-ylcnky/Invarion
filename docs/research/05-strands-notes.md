@@ -17,11 +17,11 @@ Sources: [Strands docs](https://strandsagents.com/docs/user-guide/sdk/), [hooks]
 | Use | Where |
 |---|---|
 | Budget plugin: reserve before each model call, settle after, using reported token usage | spec 01, Phase D |
-| Real orchestrator and sub-agent trees, one ledger per agent | spec 01, Phase D; spec 07 |
-| Measure spawn, planning and aggregation tokens from traces | spec 07 |
-| Budget-aware spawning as a plugin | spec 07 |
+| Real orchestrator and sub-agent trees, one ledger per agent | spec 01, Phase D; spec 09 |
+| Measure spawn, planning and aggregation tokens from traces | spec 09 |
+| Budget-aware spawning as a plugin | spec 09 |
 | Cedar-based tool approval | later authorization work (RQ2) |
-| Custom model provider with configurable usage, for deterministic and free runs | spec 01 fallback; spec 07 |
+| Custom model provider with configurable usage, for deterministic and free runs | spec 01 fallback; spec 09 |
 
 ## Limits
 

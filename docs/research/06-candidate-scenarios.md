@@ -1,20 +1,22 @@
 # Candidate scenarios beyond 01–07
 
-A review suggested six more simulations (numbered 08–13 in the review) and a sensitivity study. This note records what was done with each. Simulations 02–07 are planned, not implemented, so "already covered" below means covered by the plan.
+**Renumbered 2026-12-24.** The plan now has 10 studies, in this order: 04 reservation estimation error (below), 05 uncertain outcome, 06 duplicate and retried requests (was 04), 07 runaway and compromised agents (new, from the trust boundary below), 08 delegation depth (was 06), 09 dynamic spawning (was 07), 10 budget windows (below). References below use the new numbers.
+
+A review suggested six more simulations (numbered 08–13 in the review) and a sensitivity study. This note records what was done with each. When it was written, simulations 02–07 were planned, not implemented, so "already covered" below means covered by the plan.
 
 ## Triage
 
 | Suggestion | Decision | Where it goes |
 |---|---|---|
-| Reservation estimation error | **New simulation, narrowed** | Simulation 08 |
+| Reservation estimation error | **New simulation, narrowed** | Study 04 |
 | Fairness and starvation | **Metric, not a simulation** | Spec 01 metrics (R5.10, R5.11, expectation E10); later specs report it too. Priorities and weighted entitlements wait for a need |
-| Burst traffic, correlated demand | **Workload of an existing simulation** | Spec 07: batch fan-out (orchestrator starts 3–5 sub-agents together and waits, see `04-agent-overheads.md`) |
-| Budget replenishment, time windows | **New simulation, later** | Simulation 09 |
+| Burst traffic, correlated demand | **Workload of an existing simulation** | Study 09: batch fan-out (orchestrator starts 3–5 sub-agents together and waits, see `04-agent-overheads.md`) |
+| Budget replenishment, time windows | **New simulation, later** | Study 10 |
 | Ledger contention and scaling | **Analytic estimate, not a simulation** | Section "Ledger scaling" below |
-| Uncooperative or compromised agents | **Security track, not a simulation** | Section "Trust boundary" below; parts belong to specs 03 and 04 |
+| Uncooperative or compromised agents | **New study, with a gateway prototype** | Study 07; section "Trust boundary" below |
 | Sensitivity analysis | **Rule for every spec** | Section "Sensitivity" below |
 
-## Simulation 08: reservation estimation error
+## Study 04: reservation estimation error
 
 Question: what does the hard bound cost, and what happens when the ledger's cost estimate is wrong?
 
@@ -29,13 +31,13 @@ Dropped:
 - Missing or delayed usage information: spec 05 (uncertain outcome).
 - Plain underestimation: spec 01's negative control (`estimate.cfg`) already shows it breaks the bound.
 
-Decide after spec 01: if worst-case slack causes few false denials near exhaustion, the quantile and adaptive policies lose most of their value. Spec 01 found Central's utilization at 0.998, so little is lost to slack. The "none" policy keeps its value either way: it puts a number on the overshoot of a rule that is in use. Outline: `.kiro/specs/08-reservation-estimation-error/README.md`.
+Decide after spec 01: if worst-case slack causes few false denials near exhaustion, the quantile and adaptive policies lose most of their value. Spec 01 found Central's utilization at 0.998, so little is lost to slack. The "none" policy keeps its value either way: it puts a number on the overshoot of a rule that is in use. Outline: `.kiro/specs/04-reservation-estimation-error/README.md`.
 
-## Simulation 09: budget windows and replenishment
+## Study 10: budget windows and replenishment
 
 Question: can the protocol enforce a budget per hour, day or month instead of a lifetime total?
 
-Interesting parts: reservations open across a window boundary, carry-over vs. discard of unused budget, several windows at once. The invariant changes from `Σ spend ≤ B` to a bound per window, which `02-system-model.md` §9 notes needs different algorithms (Raghavan et al. 2007). Second priority, after 07.
+Interesting parts: reservations open across a window boundary, carry-over vs. discard of unused budget, several windows at once. The invariant changes from `Σ spend ≤ B` to a bound per window, which `02-system-model.md` §9 notes needs different algorithms (Raghavan et al. 2007). Last in the plan.
 
 ## Ledger scaling (analytic)
 
@@ -56,9 +58,9 @@ What this means:
 
 - With client-side enforcement, an agent with credentials can call the model without a reservation. This is true by construction; no simulation is needed to show it.
 - With a gateway that holds the credentials, an agent without credentials cannot reach the model at all. That is the property to build and test.
-- Reusing an old reservation and settling twice are idempotency questions (spec 04). Spending after revocation is an epoch question (spec 03, `NoStaleAdmit`).
+- Reusing an old reservation and settling twice are idempotency questions (spec 06). Spending after revocation is an epoch question (spec 03, `NoStaleAdmit`).
 
-Plan: a later security spec with a threat model and a small gateway prototype, tested by showing that an agent without credentials cannot reach the model and that every call through the gateway is reserved. Until then, no report claims a hard limit against untrusted agents.
+Plan (now study 07, runaway and compromised agents): a threat model and a small gateway prototype, tested by showing that an agent without credentials cannot reach the model and that every call through the gateway is reserved. Until then, no report claims a hard limit against untrusted agents.
 
 ## Sensitivity
 
