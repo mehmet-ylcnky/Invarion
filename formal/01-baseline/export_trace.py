@@ -11,6 +11,9 @@ FOLDER is a formal model folder, default formal/01-baseline:
   folder, in spec01-rerun/ and in bound-search/ (counts, verdict), the smallest overshoot bound
   per mode from bound-search/, and every counterexample in the folder and in spec01-rerun/,
   with each state's variables converted from TLC's notation to JSON.
+- formal/03-reclaim -> docs/simulations/03-subagent-crash-reclaim/tlc.json: the same for the
+  folder's own logs and the regression reruns in regression/01-baseline and regression/02-partition
+  (counts and verdicts only), plus the counterexamples of the folder's own logs.
 
 Standard library only. Stops if a log is missing or not in the expected format.
 """
@@ -226,9 +229,30 @@ def export_spec02(folder):
     return result, f"{len(runs)} runs, {len(traces)} counterexamples, smallest bounds {bounds}"
 
 
+# ---- spec 03
+
+def export_spec03(folder):
+    groups = [("", folder, True), ("regression/01-baseline/", folder / "regression/01-baseline", False),
+              ("regression/02-partition/", folder / "regression/02-partition", False)]
+    runs, traces = [], {}
+    for prefix, path, with_traces in groups:
+        logs = sorted(path.glob("*.out"))
+        if not logs:
+            sys.exit(f"no TLC logs in {path}; run TLC first (README.md)")
+        for log in logs:
+            name = prefix + log.stem
+            text = log.read_text(encoding="utf-8")
+            runs.append(run_summary(text, name))
+            t = trace(text, name) if with_traces else None
+            if t is not None:
+                traces[name] = t
+    return {"runs": runs, "traces": traces}, f"{len(runs)} runs, {len(traces)} counterexamples"
+
+
 STUDIES = {
     "01-baseline": ("01-central-vs-local-baseline", export_spec01),
     "02-partition": ("02-network-partition", export_spec02),
+    "03-reclaim": ("03-subagent-crash-reclaim", export_spec03),
 }
 
 

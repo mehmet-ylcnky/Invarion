@@ -25,6 +25,17 @@
 (* - Restart(c): a new incarnation with c's current epoch starts. The      *)
 (*   parent may then delegate to c again.                                  *)
 (*                                                                         *)
+(* Two protocol rules make reclaim complete (found in task A2: without     *)
+(* them, money that reaches a revoked ledger after the revocation stays    *)
+(* there):                                                                 *)
+(* - Orphaned(c): c is revoked and no replacement has started. Money that  *)
+(*   reaches an orphaned ledger (a delegation in flight at the revocation, *)
+(*   a refund of a late settlement, a grandchild's return) is sent on to   *)
+(*   the parent at once, through returned[c].                              *)
+(* - The parent delegates to c only while c's current incarnation exists.  *)
+(* Replace = FALSE disables Restart (the liveness check, task A4).         *)
+(* Forward = FALSE drops both rules: the negative control for liveness.    *)
+(*                                                                         *)
 (* Only admissions carry epochs: NoStaleAdmit is about who may start a     *)
 (* call. Delegate and Return by a stale incarnation are not modelled       *)
 (* separately; they only move money between ledgers, which the budget      *)
@@ -37,7 +48,9 @@ CONSTANTS
     B, MaxW, MaxRes,      \* budget, largest worst case, reservations per node
     MaxCounter,           \* bound on each monotone transfer counter (state bound)
     MaxEpoch,             \* revocations per node over a behaviour (state bound)
-    Epochs                \* TRUE: a ledger admits only requests of its current epoch
+    Epochs,               \* TRUE: a ledger admits only requests of its current epoch
+    Replace,              \* TRUE: a revoked node may get a replacement (Restart)
+    Forward               \* TRUE: the two reclaim rules above are on
 
 NonRoot == Nodes \ {Root}
 Children(p) == {c \in NonRoot : Parent[c] = p}
@@ -46,7 +59,7 @@ ASSUME /\ Root \in Nodes
        /\ Parent \in [NonRoot -> Nodes]
        /\ B \in Nat /\ MaxW \in (Nat \ {0}) /\ MaxRes \in Nat
        /\ MaxCounter \in Nat /\ MaxEpoch \in Nat
-       /\ Epochs \in BOOLEAN
+       /\ Epochs \in BOOLEAN /\ Replace \in BOOLEAN /\ Forward \in BOOLEAN
 
 VARIABLES
     avail, spent, res, nres,             \* as in spec 01
@@ -75,6 +88,9 @@ Reserved(n)  == SumRes(res[n])
 Held(c)      == given[c] - returned[c]
 Delegated(p) == SumFun([c \in Children(p) |-> Held(c)], Children(p))
 Budget(n)    == IF n = Root THEN B ELSE Held(n)
+
+\* c is revoked and its replacement has not started.
+Orphaned(n) == Forward /\ n # Root /\ started[n] < epoch[n]
 
 -----------------------------------------------------------------------------
 Init ==
@@ -108,10 +124,15 @@ Reserve(n, w, e) ==
 Settle(n, x, a) ==
     /\ res'   = [res EXCEPT ![n] = @ \ {x}]
     /\ spent' = [spent EXCEPT ![n] = @ + a]
-    /\ avail' = [avail EXCEPT ![n] = @ + x.r - a]
-    /\ UNCHANGED <<nres, given, seenGiven, returned, seenReturned, epoch, live, started, stale>>
+    /\ IF Orphaned(n)
+         THEN /\ returned' = [returned EXCEPT ![n] = @ + x.r - a]   \* refund sent on to the parent
+              /\ UNCHANGED avail
+         ELSE /\ avail' = [avail EXCEPT ![n] = @ + x.r - a]
+              /\ UNCHANGED returned
+    /\ UNCHANGED <<nres, given, seenGiven, seenReturned, epoch, live, started, stale>>
 
 Delegate(c, k) ==
+    /\ ~Orphaned(c)
     /\ avail[Parent[c]] >= k
     /\ given[c] + k <= MaxCounter
     /\ avail' = [avail EXCEPT ![Parent[c]] = @ - k]
@@ -126,14 +147,22 @@ Return(c, k) ==
     /\ UNCHANGED <<spent, res, nres, given, seenGiven, seenReturned, epoch, live, started, stale>>
 
 SyncDown(c, v) ==
-    /\ avail'     = [avail EXCEPT ![c] = @ + (v - seenGiven[c])]
     /\ seenGiven' = [seenGiven EXCEPT ![c] = v]
-    /\ UNCHANGED <<spent, res, nres, given, returned, seenReturned, epoch, live, started, stale>>
+    /\ IF Orphaned(c)
+         THEN /\ returned' = [returned EXCEPT ![c] = @ + (v - seenGiven[c])]   \* sent on
+              /\ UNCHANGED avail
+         ELSE /\ avail' = [avail EXCEPT ![c] = @ + (v - seenGiven[c])]
+              /\ UNCHANGED returned
+    /\ UNCHANGED <<spent, res, nres, given, seenReturned, epoch, live, started, stale>>
 
 SyncUp(c, v) ==
-    /\ avail'        = [avail EXCEPT ![Parent[c]] = @ + (v - seenReturned[c])]
     /\ seenReturned' = [seenReturned EXCEPT ![c] = v]
-    /\ UNCHANGED <<spent, res, nres, given, seenGiven, returned, epoch, live, started, stale>>
+    /\ IF Orphaned(Parent[c])
+         THEN /\ returned' = [returned EXCEPT ![Parent[c]] = @ + (v - seenReturned[c])]   \* sent on
+              /\ UNCHANGED avail
+         ELSE /\ avail' = [avail EXCEPT ![Parent[c]] = @ + (v - seenReturned[c])]
+              /\ UNCHANGED returned
+    /\ UNCHANGED <<spent, res, nres, given, seenGiven, epoch, live, started, stale>>
 
 \* Incarnation e of c stops for good.
 Crash(c, e) ==
@@ -153,6 +182,7 @@ Revoke(c) ==
 
 \* A replacement: a new incarnation with c's current epoch starts.
 Restart(c) ==
+    /\ Replace
     /\ started[c] < epoch[c]
     /\ live'    = [live EXCEPT ![c] = @ \cup {epoch[c]}]
     /\ started' = [started EXCEPT ![c] = epoch[c]]
@@ -168,6 +198,20 @@ Next ==
     \/ \E c \in NonRoot : (Revoke(c) \/ Restart(c))
 
 Spec == Init /\ [][Next]_vars
+
+\* Task A4. A child is dead when none of its incarnations runs.
+Dead(c) == live[c] = {}
+
+\* Fairness for reclaim: a dead child is eventually revoked (the failure detector), messages
+\* are eventually delivered, and the root eventually charges each stale reservation at w.
+ChargeStale(c) == \E x \in res[c] : x.ep < epoch[c] /\ Settle(c, x, x.w)
+LiveSpec ==
+    /\ Spec
+    /\ \A c \in NonRoot :
+         /\ WF_vars(Dead(c) /\ Revoke(c))
+         /\ WF_vars(\E v \in (seenGiven[c] + 1)..given[c] : SyncDown(c, v))
+         /\ WF_vars(\E v \in (seenReturned[c] + 1)..returned[c] : SyncUp(c, v))
+         /\ WF_vars(ChargeStale(c))
 
 -----------------------------------------------------------------------------
 TypeOK ==
@@ -208,4 +252,11 @@ Conservation ==
 
 \* No call was ever admitted for an incarnation whose epoch was no longer current.
 NoStaleAdmit == ~stale
+
+\* A dead child's money all gets back to the root's side: nothing left available, reserved
+\* or in flight at it.
+Reclaimed(c) ==
+    /\ avail[c] = 0 /\ res[c] = {}
+    /\ seenGiven[c] = given[c] /\ seenReturned[c] = returned[c]
+ReclaimLiveness == \A c \in NonRoot : Dead(c) ~> Reclaimed(c)
 =============================================================================

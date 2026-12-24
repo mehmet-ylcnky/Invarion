@@ -6,7 +6,9 @@ Each result names the strategy it covers. All results are bounded checks on smal
 |---|---|---|---|
 | A1 | specs 01 and 02, rerun unchanged | Hierarchical, Optimistic, Central's outbox | **done**: every configuration gives its recorded result |
 | A2 | `ReclaimBudget.tla`, `MCReclaimBudget.tla` | Hierarchical with crash, revocation and epochs | **done**: model written; parses; smoke check passes |
-| A3–A4 | `reclaim*.cfg` | Hierarchical | to do |
+| A3 | `reclaim.cfg`, `reclaim-noepoch.cfg`, `reclaim-noepoch-budget.cfg` | Hierarchical | **done**: with epochs every invariant holds; without, the budget invariants hold and `NoStaleAdmit` fails |
+| A4 | `reclaim-live.cfg`, `reclaim-live-noforward.cfg` | Hierarchical | **done**: `ReclaimLiveness` holds; without the two reclaim rules it fails |
+| A5 | `export_trace.py formal/03-reclaim` | (all of the above, for the slides) | **done**: 16 runs, 2 counterexamples; spec 01's and 02's files unchanged |
 
 ## A1: regression reruns (R7.5)
 
@@ -65,3 +67,70 @@ Only admissions carry epochs, because `NoStaleAdmit` is about who may start a ca
 4. `a`'s old incarnation reserves it.
 
 So money that is in flight to a node when it is revoked lands in the revoked ledger. With epochs it is safe there, but only a replacement or another revocation can use it. This is a stranding case for the liveness check (task A4), and the simulator's revocation must handle a grant in flight at revocation time (task B4).
+
+## A3: safety with and without epochs (R7.2, R7.3)
+
+**Two protocol rules added after A2.** The A2 finding (money that reaches a revoked ledger stays there) needs a rule, not only a note. `ReclaimBudget.tla` now has:
+- **Sent on:** while a node is revoked and no replacement has started (`Orphaned`), any money that reaches its ledger is passed to the parent at once, through `returned`. That covers a delegation in flight at the revocation, the refund of a late settlement, and a grandchild's return.
+- **No new money for a revoked node:** the parent delegates to a node only while its current incarnation exists.
+
+`Forward = FALSE` turns both rules off (the negative control of A4). `Replace = FALSE` disables replacements.
+
+**Bounds** (spec 01's baseline, plus one revocation per node):
+
+| Constant | Value | Why this is enough |
+|---|---|---|
+| tree | r → a → c | as spec 01: a middle node that is revoked while it has a child, and a leaf |
+| `B`, `MaxW` | 2, 2 | as spec 01: two calls of 1 or one of 2, so a revoked node can hold money and have a call open |
+| `MaxRes` | 2 per node | one reservation before the revocation and one after it, by either incarnation |
+| `MaxCounter` | 3 | as spec 01: a delegation, a revocation's return and a refill all fit |
+| `MaxEpoch` | 1 | one revocation per node. A stale admission needs one revocation; a second one repeats the same steps |
+| `Replace` | TRUE | a replacement, so the root may refill the ledger the old incarnation can still reach |
+
+**Results** (TLC2 2026.12.16, 14 workers):
+
+| Config | Epochs | Distinct states | Depth | Time | Result |
+|---|---|---|---|---|---|
+| `reclaim.cfg` | on | 956,696 | 37 | 14 s | every invariant holds: `TypeOK`, `ViewsConservative`, `AvailNonNegative`, `HierarchySafety`, `CommittedSafety`, `GlobalBudgetSafety`, `Conservation`, `NoStaleAdmit` |
+| `reclaim-noepoch-budget.cfg` | off | 1,563,544 | 37 | 27 s | every budget invariant holds (`NoStaleAdmit` not checked, so TLC explores everything) |
+| `reclaim-noepoch.cfg` | off | 1,768 when it stopped | 10 | 1 s | **`NoStaleAdmit` violated**, as expected |
+
+The `reclaim-noepoch.cfg` counterexample, 6 states:
+1. the root delegates 1 to `a`;
+2. the root revokes `a` before the delegation arrives (a false suspicion: `a`'s incarnation 0 is still running);
+3. a replacement, incarnation 1, starts on `a`'s ledger;
+4. the delegation arrives, for the replacement;
+5. incarnation 0 reserves it.
+
+Without epochs, the old incarnation spends money meant for its replacement. With epochs the same reservation is refused, and nothing in the budget invariants depends on it. This re-establishes the finding of `docs/research/02-system-model.md` section 6: epochs protect who may spend, not the total.
+
+## A4: reclaim liveness (R7.4)
+
+`ReclaimLiveness`: whenever a child is dead (no incarnation runs), eventually nothing is left available or reserved at it and nothing is in flight to or from it. It is checked under `LiveSpec`, which adds weak fairness of:
+- revoking a dead child (the failure detector eventually acts);
+- delivering each transfer (`SyncDown`, `SyncUp`);
+- the root charging each stale reservation at its worst case.
+
+Bounds are one step below A3 (`MaxRes = 1`, `MaxCounter = 2`), because liveness checking explores the behaviour graph, not only the states. `Replace = FALSE`: a replacement that crashed in turn would need a second revocation, which `MaxEpoch = 1` does not allow.
+
+| Config | Rules | Distinct states | Depth | Result |
+|---|---|---|---|---|
+| `reclaim-live.cfg` | on | 15,392 | 23 | `ReclaimLiveness` and the invariants hold |
+| `reclaim-live-noforward.cfg` | off | 18,368 | 22 | **`ReclaimLiveness` violated**, as expected |
+
+The negative control's trace (15 states): `a` is revoked and crashes; the root then delegates 2 to it anyway; the money arrives at the revoked ledger, and `a` ends with 1 available forever, since its one revocation is used up. With the two rules, that delegation is not sent, and anything already on its way is passed back.
+
+What A3 and A4 establish, within these bounds, for **Hierarchical**:
+- revocation at any time, of a crashed or a live child, keeps every budget invariant, with or without epochs;
+- epochs are what keeps a revoked incarnation from spending;
+- with the two rules, a dead child's money always gets back to the parent.
+
+These are checks on a three-node tree with `B = 2`, not proofs for larger trees or budgets.
+
+## A5: results for the slides
+
+`python3 formal/01-baseline/export_trace.py formal/03-reclaim` writes `docs/simulations/03-subagent-crash-reclaim/tlc.json`:
+- the counts and verdict of every log in this folder and in `regression/`;
+- the counterexamples of this folder's own logs, converted to JSON.
+
+Spec 01's and spec 02's `tlc.json` are byte-identical after the change.
