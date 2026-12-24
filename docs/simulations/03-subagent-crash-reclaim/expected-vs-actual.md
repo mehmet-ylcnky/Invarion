@@ -1,6 +1,6 @@
 # Spec 03: expected vs actual results (task C2)
 
-Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit b2c8f8c. Values are mean ± 95% Student's t half-width. Every run is compared with the same scenario and seed without the crash and without reclaim ("paired run"). Expectations are design section 4. E12 is from Phase A (`formal/03-reclaim/README.md`); E13 comes after Phase D.
+Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit b2c8f8c. Values are mean ± 95% Student's t half-width. Every run is compared with the same scenario and seed without the crash and without reclaim ("paired run"). Expectations are design section 4. E12 is from Phase A (`formal/03-reclaim/README.md`); E13 is from Phase D (`emulator-notes.md`).
 
 ## Summary
 
@@ -18,7 +18,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit b2c8
 | E10 | False suspicion, with and without epochs | **Partly refuted** |
 | E11 | Optimistic | **Confirmed** |
 | E12 | TLC | **Confirmed, with a correction** (Phase A) |
-| E13 | Emulator | pending (Phase D) |
+| E13 | Emulator | **Confirmed** (Phase D) |
 
 ## Evidence
 
@@ -36,7 +36,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds, git commit b2c8
 | E10 | **Partly refuted** | **Hierarchical:** 3 false suspicions, the revocations applied at heal, 3 replacements; with epochs 0 stale admissions and 15 stale denials, one per old worker, which then stops (confirmed). Without epochs 54.8 ± 2 stale admissions (expected tens to hundreds), and the budget holds in both variants (confirmed). **Central** behaves differently from the expectation. Its revocation is applied at the root at once, at 146 s, not at heal, so the replacements start 10 s later, still inside the cut. They are cut off too, are suspected again 30 s after they start, and so on, every 40 s until the heal: 21 suspicions and 21 replacements (7 per sub-agent) in every seed. With epochs, 105 stale denials; without, 180 ± 5 stale admissions after heal, when old and new incarnations work in parallel, and the fairness shortfall grows by $1.61. |
 | E11 | **Confirmed** | Optimistic holds no money to strand, but the crashed sub-agents' open reservations stay in the others' views: $0.28 of headroom with the busiest crashed (expected ≈ $0.27), $0.03 with the quietest, for the rest of the run. Its overshoot change is within its interval (−$0.007 ± 0.006 busiest, −$0.002 ± 0.007 quietest). |
 | E12 | **Confirmed, with a correction** | See `formal/03-reclaim/README.md`. With epochs every invariant holds (956,696 states); without, the budget invariants hold (1,563,544 states) and `NoStaleAdmit` fails in 6 states; `ReclaimLiveness` holds (15,392 states) and fails without the two reclaim rules. The rules were not in the design: TLC showed that money reaching a revoked ledger after the revocation stays there. They were added to the model, the design and the simulator. The regression reruns of specs 01 and 02 give their recorded results. |
-| E13 | pending | Phase D. |
+| E13 | **Confirmed** | `emulator-notes.md`. Every check of design 3.4 passed for Central and Hierarchical at 3 × 3 and 10 × 5, crash and false suspicion. Each revocation, sent twice, moved the money once (0 µ$ for Central, whose sub-agents hold none; 2,982 to 16,426 µ$ for Hierarchical). The 3 or 15 calls in flight were charged at `w` once. The revoked incarnation's 21 or 135 requests were refused as `StaleEpoch` and sent no Converse call. In the Strands run, the orchestrator revoked the killed sub-agent, got 5,155 µ$ back and spent it, with no overshoot. One wording difference: a late settlement applies nothing, because the call was already charged at `w` at the revocation (Q4). |
 
 ## Findings not covered by an expectation
 
