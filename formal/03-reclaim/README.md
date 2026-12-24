@@ -35,4 +35,4 @@ The counterexample is not compared: TLC picks a random fingerprint seed and runs
 | 02 | `cut` | `OvershootAtMost` violated, 6 states | violated, 7 states: an extra settle before the cut, then the same frozen-view admissions to `B + 3` |
 | 02 | `cut-bound` | 303,838, depth 26 | same |
 | 02 | `outbox` | 50,576, depth 21 | same |
-| 02 | `outbox-notomb` | `Liveness` violated, 18 states | violated, 17 states: the request for id 2 is lost during the cut instead of delayed past its release, and after heal the root again holds id 2 for a sender that gave up, with no tombstone |
+| 02 | `outbox-notomb` | `Liveness` violated, 18 states | violated, 17 states: the same mechanism with other details. The request for id 1 is lost during the cut; id 2's request is delayed past its own release, as before, and after heal the root holds id 2 for a sender that gave up, with no tombstone |
