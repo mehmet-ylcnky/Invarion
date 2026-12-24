@@ -1,6 +1,6 @@
 # Agent overheads and how real systems spawn agents
 
-Notes that motivate spec 07 and the reservation-slack metric in spec 01.
+Notes that motivate spec 09 and the reservation-slack metric in spec 01.
 
 ## What counts as overhead
 
@@ -52,4 +52,4 @@ Cannot model:
 ## Decision
 
 - Spec 01 keeps a fixed set of agents started at time 0 at no cost, as a clean baseline, and states this assumption. It adds the reservation-slack metric.
-- Spec 07 covers dynamic spawning and spawn overhead, after spec 03, because it reuses reclaim.
+- Spec 09 covers dynamic spawning and spawn overhead, after spec 08 (delegation depth); it reuses spec 03's reclaim.

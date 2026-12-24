@@ -259,7 +259,7 @@ fn summary(cases: &[Case], results: &[Vec<Vec<RunResult>>], seeds: u64, elapsed:
         seeds.saturating_sub(1)
     ));
     line(String::new());
-    line("**Assumptions.** All sub-agents and workers exist from time 0 and cost nothing to start; spawn, planning and aggregation tokens are not modelled (spec 07). Results understate total cost but not the relative cost of enforcement. Prices are illustrative.".into());
+    line("**Assumptions.** All sub-agents and workers exist from time 0 and cost nothing to start; spawn, planning and aggregation tokens are not modelled (spec 09). Results understate total cost but not the relative cost of enforcement. Prices are illustrative.".into());
     line(String::new());
 
     line("## Parameters (defaults)".into());

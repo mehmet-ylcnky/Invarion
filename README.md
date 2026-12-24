@@ -50,16 +50,17 @@ A central counter is a real contender, not a strawman. LLM calls take seconds an
 | 01 | Central vs local baseline | With no failures, what do central and local enforcement cost and lose? | **done**: [report](docs/simulations/01-central-vs-local-baseline/report.md) |
 | 02 | Network partition | Who can still spend while cut off, and does anyone overspend? | **done**: [report](docs/simulations/02-network-partition/report.md) |
 | 03 | Sub-agent crash and reclaim | Can a crashed agent's budget be reused safely, even if it was only slow? | **done**: [report](docs/simulations/03-subagent-crash-reclaim/report.md) |
-| 04 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
+| 04 | Reservation estimation error | What does worst-case reservation cost, and what if the ledger's token bound or prices are wrong? | planned |
 | 05 | Uncertain outcome | What if a call times out after it actually succeeded? | planned |
-| 06 | Delegation depth | How do deeper trees and sibling transfers behave? | planned |
-| 07 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, can spawning be budget-aware, and what do batch fan-out bursts do? | planned |
-| 08 | Reservation estimation error | What does worst-case reservation cost, and what if the ledger's token bound or prices are wrong? | planned |
-| 09 | Budget windows and replenishment | Can the limit be enforced per hour, day or month, with reservations open across a window boundary? | planned |
+| 06 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
+| 07 | Runaway and compromised agents | When one agent loops or is hijacked, does the shared budget protect the rest of the team, and can an agent that bypasses the plugin still be stopped? | planned |
+| 08 | Delegation depth | How do deeper trees and sibling transfers behave? | planned |
+| 09 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, can spawning be budget-aware, and what do batch fan-out bursts do? | planned |
+| 10 | Budget windows and replenishment | Can the limit be enforced per hour, day or month, with reservations open across a window boundary? | planned |
 
-Candidates that were considered and placed elsewhere (fairness, bursts, ledger scaling, untrusted agents) are recorded in `docs/research/06-candidate-scenarios.md`.
+Candidates that were considered and placed elsewhere (fairness, bursts, ledger scaling) are recorded in `docs/research/06-candidate-scenarios.md`.
 
-**Trust boundary.** The simulations and the Strands experiment assume cooperative agents: the budget plugin runs inside the agent, which holds its own credentials. A hard limit against an agent that ignores the plugin needs a gateway that holds the provider credentials. That is planned as separate security work, and no result here claims it until then.
+**Trust boundary.** The simulations and the Strands experiment assume cooperative agents: the budget plugin runs inside the agent, which holds its own credentials. A hard limit against an agent that ignores the plugin needs a gateway that holds the provider credentials. Study 07 builds and tests one; no result before it claims such a limit.
 
 Results for each simulation are published under `docs/simulations/<id>/` as Markdown (report, summary, notes). The data (CSV, JSON) and the presentation are generated locally; each report's "Reproduce" section has the commands.
 

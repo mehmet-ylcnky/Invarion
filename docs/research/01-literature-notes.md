@@ -51,11 +51,11 @@ The team budget, as implemented:
 - **Gaps** that map to our planned specs:
   - the counter resets on a proxy restart because the usage log is off by default (specs 03, 05);
   - calls with unreadable usage, failed calls and cut-off streams count 0 (spec 05);
-  - harnesses retry up to 5 times (spec 04);
-  - agent labels are not authenticated, so an agent can charge a peer's label; the team total is unaffected (trust boundary);
-  - helper agents (testers, judge, duplicate checker) spend from the same pool, and workers keep calling the model for up to about 10 minutes after the deadline while the run shuts down (spec 07).
+  - harnesses retry up to 5 times (spec 06);
+  - agent labels are not authenticated, so an agent can charge a peer's label; the team total is unaffected (spec 07);
+  - helper agents (testers, judge, duplicate checker) spend from the same pool, and workers keep calling the model for up to about 10 minutes after the deadline while the run shuts down (spec 09).
 
-Relevance: Agensh's rule is our Central strategy without the deposit. Spec 01's negative control (reserve less than `w`) shows it can break the bound; simulation 08 measures by how much (`06-candidate-scenarios.md`). The proxy is the gateway that holds credentials, which spec 01 notes it does not build, and it is a natural place for reserve-then-settle: hold `w` at the admission check, using the output cap the proxy already forces, and settle where it records usage. Its team is flat, so it corresponds to our tree with one level.
+Relevance: Agensh's rule is our Central strategy without the deposit. Spec 01's negative control (reserve less than `w`) shows it can break the bound; study 04 measures by how much (`06-candidate-scenarios.md`). The proxy is the gateway that holds credentials, which spec 01 notes it does not build, and it is a natural place for reserve-then-settle: hold `w` at the admission check, using the output cap the proxy already forces, and settle where it records usage. Its team is flat, so it corresponds to our tree with one level.
 
 Not read: DeLM (Mao and Mirhoseini 2026, arXiv:2606.10662), the shared-context design Agensh adapts.
 
