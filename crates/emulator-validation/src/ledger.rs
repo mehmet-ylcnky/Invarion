@@ -8,6 +8,12 @@
 //! `settle_keyed` and `release_keyed` delete it in the same transaction, so a re-sent
 //! settlement or release applies at most once. A release for an id that was never reserved
 //! leaves a tombstone `tomb#<id>`, and a later `reserve_keyed` with that id is denied.
+//!
+//! Spec 03 D1 adds epochs. A ledger item may carry an `epoch` attribute; a missing one is
+//! epoch 0, so spec 01's and 02's items and operations are unchanged. `reserve_epoch`,
+//! `reserve_keyed_epoch` and `top_up_epoch` admit only requests of the epoch an item holds now
+//! (`StaleEpoch` otherwise). `revoke` bumps a child's epoch and moves its available balance to
+//! the parent in one transaction, at most once per epoch.
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
@@ -64,6 +70,39 @@ pub enum Released {
     Released,
     /// No reservation with this id: a tombstone now denies any later reserve with it.
     Tombstoned,
+}
+
+/// Spec 03: the outcome of an epoch-checked reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochReservation {
+    Admitted,
+    /// `avail < w`: nothing changed.
+    Denied,
+    /// The request's epoch is not the ledger's current one: its incarnation was revoked.
+    StaleEpoch,
+}
+
+/// Spec 03: the outcome of a revocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoked {
+    /// The child moved to the next epoch and `returned` went to the parent.
+    Applied { returned: Money },
+    /// The child had already left the expected epoch: an earlier send was applied.
+    AlreadyRevoked,
+}
+
+/// Spec 03: an open reservation, as stored in its `res#<id>` item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenReservation {
+    pub id: String,
+    pub ledger: String,
+    pub w: Money,
+    pub epoch: u64,
+}
+
+/// The condition "the item's epoch is `:e`", where a missing epoch is 0.
+fn epoch_is(e: u64) -> &'static str {
+    if e == 0 { "(attribute_not_exists(epoch) OR epoch = :e)" } else { "epoch = :e" }
 }
 
 /// Item keys of a reservation and of its tombstone.
@@ -395,6 +434,186 @@ impl Ledgers {
             }
         }
         Err(format!("release {id} on {pk}: reservation kept reappearing"))
+    }
+
+    /// Spec 03: the current epoch of item `pk` (0 if it has none), strongly consistent.
+    pub async fn epoch(&self, pk: &str) -> Result<u64, String> {
+        let got = self.client.get_item().table_name(&self.table).key("pk", key(pk)).consistent_read(true).send().await.map_err(err)?;
+        let item = got.item().ok_or_else(|| format!("item {pk} does not exist"))?;
+        Ok(item.get("epoch").and_then(|v| v.as_n().ok()).and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Spec 03 D1: reserves `w` at `pk` for a request of epoch `e`, as `reserve`, but only if
+    /// `pk`'s epoch is `e`. Hierarchical: a worker at its own sub-agent's ledger.
+    pub async fn reserve_epoch(&self, pk: &str, w: Money, e: u64) -> Result<EpochReservation, String> {
+        if w <= 0 {
+            return Err(format!("ledger {pk}: worst case {w} must be > 0"));
+        }
+        let cond = format!("avail >= :w AND {}", epoch_is(e));
+        let item = self.update_epoch(pk, "SET avail = avail - :w, reserved = reserved + :w", &cond, &[(":w", w)], e)?;
+        match self.transact(vec![item]).await? {
+            None => Ok(EpochReservation::Admitted),
+            Some(_) => self.denied_or_stale(pk, e).await,
+        }
+    }
+
+    /// Spec 03 D1: `reserve_keyed` for a request of epoch `e`, admitted only if the item
+    /// `epoch_pk` (the sub-agent's own ledger item) is at epoch `e`. Central: `pk` is the root,
+    /// `epoch_pk` the sub-agent. The reservation item records the epoch and `epoch_pk`.
+    pub async fn reserve_keyed_epoch(&self, pk: &str, epoch_pk: &str, id: &str, w: Money, e: u64) -> Result<EpochReservation, String> {
+        if w <= 0 {
+            return Err(format!("ledger {pk}: worst case {w} must be > 0"));
+        }
+        let same = pk == epoch_pk;
+        let cond = if same { format!("avail >= :w AND {}", epoch_is(e)) } else { "avail >= :w".to_string() };
+        let ledger = if same {
+            self.update_epoch(pk, "SET avail = avail - :w, reserved = reserved + :w", &cond, &[(":w", w)], e)?
+        } else {
+            self.update(pk, "SET avail = avail - :w, reserved = reserved + :w", &cond, &[(":w", w)])?
+        };
+        let res = Put::builder()
+            .table_name(&self.table)
+            .item("pk", key(&res_key(id)))
+            .item("ledger", key(pk))
+            .item("by", key(epoch_pk))
+            .item("w", n(w))
+            .item("epoch", n(e as Money))
+            .condition_expression("attribute_not_exists(pk)")
+            .build()
+            .map_err(err)?;
+        let mut items = vec![ledger, TransactWriteItem::builder().put(res).build(), self.absent(&tomb_key(id))?];
+        if !same {
+            let c = ConditionCheck::builder()
+                .table_name(&self.table)
+                .key("pk", key(epoch_pk))
+                .condition_expression(epoch_is(e))
+                .expression_attribute_values(":e", n(e as Money))
+                .build()
+                .map_err(err)?;
+            items.push(TransactWriteItem::builder().condition_check(c).build());
+        }
+        match self.transact(items).await? {
+            None => Ok(EpochReservation::Admitted),
+            Some(c) if failed(&c, 1) => Err(format!("ledger {pk}: reservation id {id} is already open")),
+            Some(c) if failed(&c, 3) => Ok(EpochReservation::StaleEpoch),
+            Some(c) if failed(&c, 2) => Ok(EpochReservation::Denied),
+            Some(c) if failed(&c, 0) => if same { self.denied_or_stale(pk, e).await } else { Ok(EpochReservation::Denied) },
+            Some(c) => Err(format!("reserve {id} on {pk} cancelled, reasons {c:?}")),
+        }
+    }
+
+    /// Spec 03 D1: `top_up`, but only into a receiver at epoch `e`, so the root never sends
+    /// money to a revoked ledger (task A3's rule; a transaction leaves no money in flight).
+    pub async fn top_up_epoch(&self, from: &str, to: &str, g: Money, token: &str, e: u64) -> Result<Option<TopUp>, String> {
+        if g <= 0 || from == to {
+            return Err(format!("top-up {from} → {to}: needs g > 0 and two ledgers, got g = {g}"));
+        }
+        let src = self.update(from, "SET avail = avail - :g", "avail >= :g", &[(":g", g)])?;
+        let cond = format!("attribute_exists(pk) AND {}", epoch_is(e));
+        let dst = self.update_epoch(to, "SET avail = avail + :g", &cond, &[(":g", g)], e)?;
+        use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+        let mut attempt = 0;
+        loop {
+            let out = self.client.transact_write_items().transact_items(src.clone()).transact_items(dst.clone()).client_request_token(token).send().await;
+            match out {
+                Ok(_) => return Ok(Some(TopUp::Granted)),
+                Err(e2) => match e2.as_service_error() {
+                    Some(TransactWriteItemsError::TransactionCanceledException(x)) => {
+                        let codes: Vec<&str> = x.cancellation_reasons().iter().map(|r| r.code().unwrap_or("")).collect();
+                        if attempt < CONFLICT_RETRIES && codes.contains(&"TransactionConflict") {
+                            self.conflicts.fetch_add(1, Ordering::SeqCst);
+                            conflict_backoff(attempt).await;
+                            attempt += 1;
+                            continue;
+                        }
+                        if codes.get(1) == Some(&"ConditionalCheckFailed") {
+                            return Ok(None); // the receiver left epoch e: revoked
+                        }
+                        if codes.first() == Some(&"ConditionalCheckFailed") {
+                            return Ok(Some(TopUp::SourceShort));
+                        }
+                        return Err(format!("top-up {from} → {to} cancelled, reasons {codes:?}"));
+                    }
+                    _ => return Err(err(e2)),
+                },
+            }
+        }
+    }
+
+    /// Spec 03 D1: the parent revokes `child` at epoch `expected`. In one transaction, on the
+    /// condition that the child is still at `expected` and holds the `avail` just read: the child
+    /// moves to `expected + 1` with `avail = 0`, and the parent gets that `avail`. A balance that
+    /// changed meanwhile is read again and retried; a child already past `expected` means an
+    /// earlier send was applied, so a revocation sent twice moves the money once.
+    pub async fn revoke(&self, child: &str, parent: &str, expected: u64) -> Result<Revoked, String> {
+        for _ in 0..20 {
+            let b = self.balance(child).await?;
+            if self.epoch(child).await? != expected {
+                return Ok(Revoked::AlreadyRevoked);
+            }
+            let next = (expected + 1) as Money;
+            let cond = format!("avail = :a AND {}", epoch_is(expected));
+            let c = Update::builder()
+                .table_name(&self.table)
+                .key("pk", key(child))
+                .update_expression("SET epoch = :next, avail = :zero")
+                .condition_expression(cond)
+                .expression_attribute_values(":a", n(b.avail))
+                .expression_attribute_values(":e", n(expected as Money))
+                .expression_attribute_values(":next", n(next))
+                .expression_attribute_values(":zero", n(0))
+                .build()
+                .map_err(err)?;
+            let p = self.update(parent, "SET avail = avail + :a", "attribute_exists(pk)", &[(":a", b.avail)])?;
+            match self.transact(vec![TransactWriteItem::builder().update(c).build(), p]).await? {
+                None => return Ok(Revoked::Applied { returned: b.avail }),
+                Some(codes) if failed(&codes, 0) => continue, // balance or epoch changed: read again
+                Some(codes) => return Err(format!("revoke {child} cancelled, reasons {codes:?}")),
+            }
+        }
+        Err(format!("revoke {child}: its balance kept changing"))
+    }
+
+    /// Spec 03 D1: the open reservations made under epoch item `epoch_pk` (`reserve_keyed_epoch`).
+    pub async fn open_reservations(&self, epoch_pk: &str) -> Result<Vec<OpenReservation>, String> {
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let page = self.client.scan().table_name(&self.table).consistent_read(true).set_exclusive_start_key(start).send().await.map_err(err)?;
+            for item in page.items() {
+                let pk = item.get("pk").and_then(|v| v.as_s().ok()).cloned().unwrap_or_default();
+                let by = item.get("by").and_then(|v| v.as_s().ok());
+                if let (Some(id), Some(by)) = (pk.strip_prefix("res#"), by)
+                    && by == epoch_pk
+                {
+                    out.push(OpenReservation {
+                        id: id.to_string(),
+                        ledger: item.get("ledger").and_then(|v| v.as_s().ok()).cloned().unwrap_or_default(),
+                        w: number(item, "w")?,
+                        epoch: number(item, "epoch")? as u64,
+                    });
+                }
+            }
+            start = page.last_evaluated_key().cloned();
+            if start.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// After a failed epoch-checked write on `pk`: stale if `pk` left epoch `e`, else denied.
+    async fn denied_or_stale(&self, pk: &str, e: u64) -> Result<EpochReservation, String> {
+        Ok(if self.epoch(pk).await? != e { EpochReservation::StaleEpoch } else { EpochReservation::Denied })
+    }
+
+    fn update_epoch(&self, pk: &str, expr: &str, cond: &str, values: &[(&str, Money)], e: u64) -> Result<TransactWriteItem, String> {
+        let mut u = Update::builder().table_name(&self.table).key("pk", key(pk)).update_expression(expr).condition_expression(cond);
+        for (name, v) in values {
+            u = u.expression_attribute_values(*name, n(*v));
+        }
+        u = u.expression_attribute_values(":e", n(e as Money));
+        Ok(TransactWriteItem::builder().update(u.build().map_err(err)?).build())
     }
 
     /// Whether an item with key `pk` exists (strongly consistent); for checks on `res#`/`tomb#`.

@@ -7,11 +7,13 @@ formal/*_TTrace_*.tla
 formal/*_TTrace_*.bin
 formal/**/*_TTrace_*.tla
 formal/**/*_TTrace_*.bin
-# Simulations 01 and 02: only the write-ups (.md) are published; data, slides and build scripts stay local.
+# Simulations 01–03: only the write-ups (.md) are published; data, slides and build scripts stay local.
 docs/simulations/01-central-vs-local-baseline/*
 !docs/simulations/01-central-vs-local-baseline/*.md
 docs/simulations/02-network-partition/*
 !docs/simulations/02-network-partition/*.md
+docs/simulations/03-subagent-crash-reclaim/*
+!docs/simulations/03-subagent-crash-reclaim/*.md
 # Narration scripts for video recordings stay local (after the rule above, so they stay ignored).
 docs/simulations/*/transcript*.md
 docs/simulations/*/video/

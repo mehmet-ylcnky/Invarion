@@ -6,9 +6,10 @@
 //!
 //! With `--study 02` it runs spec 02's partition protocol instead (see `study02.rs`).
 //!
-//! Usage: cargo run --release -p budget-sim -- [--study 01|02] [--seeds N] [--out DIR]
+//! Usage: cargo run --release -p budget-sim -- [--study 01|02|03] [--seeds N] [--out DIR]
 
 mod study02;
+mod study03;
 
 use budget_sim::{Micros, RunResult, Scenario, Strategy, Trace, mean_ci95, reference, simulate, simulate_traced};
 use std::fmt::Write as _;
@@ -56,7 +57,8 @@ fn parse_args() -> Result<Args, String> {
                 args.study = match it.next().as_deref() {
                     Some("1" | "01") => 1,
                     Some("2" | "02") => 2,
-                    v => return Err(format!("--study: expected 01 or 02, got {v:?}")),
+                    Some("3" | "03") => 3,
+                    v => return Err(format!("--study: expected 01, 02 or 03, got {v:?}")),
                 }
             }
             "--seeds" => {
@@ -68,12 +70,16 @@ fn parse_args() -> Result<Args, String> {
             }
             "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a value")?)),
             "-h" | "--help" => {
-                return Err("usage: budget-sim [--study 01|02 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
+                return Err("usage: budget-sim [--study 01|02|03 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let folder = if args.study == 1 { "01-central-vs-local-baseline" } else { "02-network-partition" };
+    let folder = match args.study {
+        1 => "01-central-vs-local-baseline",
+        2 => "02-network-partition",
+        _ => "03-subagent-crash-reclaim",
+    };
     args.out = out.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/simulations").join(folder));
     Ok(args)
 }
@@ -162,6 +168,9 @@ fn main() -> ExitCode {
     };
     if args.study == 2 {
         return study02::main(&args.out, args.seeds);
+    }
+    if args.study == 3 {
+        return study03::main(&args.out, args.seeds);
     }
     let started = Instant::now();
     let cases = cases();
@@ -609,6 +618,30 @@ mod tests {
         }
         let expected = fs::read_to_string(&path).expect("no spec01.fingerprint; see this test's comment");
         assert_eq!(fingerprint(&csv), expected, "spec 01's results changed");
+    }
+
+    /// Spec 03 R1.2: spec 02's output must not change either. Same scheme as spec 01's guard,
+    /// over `--study 02`'s results.csv (30 seeds):
+    ///   cargo test --release -p budget-sim spec02_results_are_unchanged -- --ignored
+    /// With UPDATE_SPEC02_FINGERPRINT=1 it writes spec02.fingerprint, only if the local
+    /// results.csv exists and matches.
+    #[test]
+    #[ignore = "runs spec 02's full protocol; run in release with --ignored"]
+    fn spec02_results_are_unchanged() {
+        let csv = study02::results_csv(30);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let local = fs::read_to_string(dir.join("../../docs/simulations/02-network-partition/results.csv")).ok();
+        if let Some(local) = &local {
+            assert!(*local == csv, "results differ from the local spec 02 results.csv");
+        }
+        let path = dir.join("spec02.fingerprint");
+        if std::env::var_os("UPDATE_SPEC02_FINGERPRINT").is_some() {
+            assert!(local.is_some(), "refusing to write the fingerprint without the local results.csv to check against");
+            fs::write(&path, fingerprint(&csv)).expect("cannot write the fingerprint");
+            return;
+        }
+        let expected = fs::read_to_string(&path).expect("no spec02.fingerprint; see this test's comment");
+        assert_eq!(fingerprint(&csv), expected, "spec 02's results changed");
     }
 
     #[test]

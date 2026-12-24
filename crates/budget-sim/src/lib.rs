@@ -67,6 +67,24 @@ pub struct Scenario {
     /// Spec 02 R5: the partition whose interval and cut-off side the window metrics measure. Set
     /// by `with_partition` and kept by `without_partitions`, so the paired run measures the same.
     pub window: Option<Partition>,
+    /// Spec 03: sub-agents that crash. Empty in specs 01 and 02.
+    pub crashes: Vec<Crash>,
+    /// Spec 03: heartbeats, failure detection and revocation (Central and Hierarchical).
+    pub reclaim: bool,
+    /// Spec 03: a ledger admits only requests of its current epoch (`false`: the check is off).
+    pub epochs: bool,
+    pub heartbeat_ms: u64,
+    pub detect_ms: u64,
+    /// Spec 03: a revoked sub-agent is replaced this long after its money is back at the root.
+    pub replace_ms: Option<u64>,
+}
+
+/// Spec 03 R2.1: the sub-agents of the given demand ranks crash at `at`: they and their
+/// workers stop for good; calls in flight never settle. Their ledgers keep their state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crash {
+    pub ranks: Vec<usize>,
+    pub at: Micros,
 }
 
 /// One case of spec 02's protocol (design 3.3). Labels have no commas, for the CSV.
@@ -118,6 +136,47 @@ pub fn partition_protocol() -> Vec<PartitionCase> {
         let mut sc = Scenario::skewed();
         sc.timeout_ms = ms;
         add("timeout", format!("timeout = {ms} ms"), base(sc, busy));
+    }
+    list
+}
+
+/// Spec 03's protocol (design 3.2, R6.1, R6.2). Each case's paired run is
+/// `sc.without_crashes()`: the same scenario, partitions included, with no crash and no reclaim.
+pub fn crash_protocol() -> Vec<PartitionCase> {
+    const S: Micros = 1_000_000;
+    let (busy, quiet) = (&[1, 2, 3][..], &[8, 9, 10][..]);
+    let crash = |sc: Scenario, ranks: &[usize], at_s: u64| sc.with_crash(Crash { ranks: ranks.to_vec(), at: at_s * S });
+    let base = |sc: Scenario, ranks: &[usize]| crash(sc, ranks, 120).with_reclaim(30_000);
+    let mut list = Vec::new();
+    let mut add = |group, label: String, sc| list.push(PartitionCase { group, label, sc });
+    add("base", "busiest crash".into(), base(Scenario::skewed(), busy));
+    add("base", "quietest crash".into(), base(Scenario::skewed(), quiet));
+    add("base", "uniform".into(), base(Scenario::uniform(), busy));
+    for at in [120, 450, 750] {
+        add("crash time", format!("{at} s"), crash(Scenario::skewed(), quiet, at).with_reclaim(30_000));
+    }
+    for (label, ranks) in [("1 crash", &[8][..]), ("3 crash", quiet), ("5 crash", &[6, 7, 8, 9, 10][..])] {
+        add("number", label.into(), base(Scenario::skewed(), ranks));
+    }
+    for ms in [10_000, 30_000, 120_000] {
+        add("detection", format!("detect = {} s", ms / 1_000), crash(Scenario::skewed(), quiet, 120).with_reclaim(ms));
+    }
+    for (side, ranks) in [("busiest", busy), ("quietest", quiet)] {
+        for pct in [25, 50, 75] {
+            let mut sc = Scenario::skewed();
+            sc.root_reserve_pct = pct;
+            add("reserve", format!("{side} crash / reserve {pct}%"), base(sc, ranks));
+        }
+    }
+    let mut sc = base(Scenario::skewed(), busy);
+    sc.replace_ms = Some(10_000);
+    add("replacement", "busiest crash / replaced after 10 s".into(), sc);
+    add("no reclaim", "quietest crash / no detection".into(), crash(Scenario::skewed(), quiet, 120));
+    for epochs in [true, false] {
+        let mut sc = Scenario::skewed().with_partition(Partition::new(busy.iter().copied(), 120 * S, Some(420 * S))).with_reclaim(30_000);
+        sc.replace_ms = Some(10_000);
+        sc.epochs = epochs;
+        add("false suspicion", format!("busiest cut off 120-420 s / epochs {}", if epochs { "on" } else { "off" }), sc);
     }
     list
 }
@@ -176,6 +235,12 @@ impl Scenario {
             timeout_ms: 2_000,
             outbox_retry_ms: 1_000,
             window: None,
+            crashes: Vec::new(),
+            reclaim: false,
+            epochs: true,
+            heartbeat_ms: 5_000,
+            detect_ms: 30_000,
+            replace_ms: None,
         }
     }
 
@@ -214,6 +279,31 @@ impl Scenario {
     /// Spec 02 R6.2: the same scenario with no link cut, measured over the same window.
     pub fn without_partitions(&self) -> Self {
         Self { partitions: Vec::new(), ..self.clone() }
+    }
+
+    /// Spec 03: the same scenario with no crash and no reclaim (detection off), keeping the
+    /// partitions: the paired run of a crash case.
+    pub fn without_crashes(&self) -> Self {
+        Self { crashes: Vec::new(), reclaim: false, replace_ms: None, ..self.clone() }
+    }
+
+    /// Spec 03: adds a crash after checking it against this scenario.
+    pub fn with_crash(mut self, c: Crash) -> Self {
+        assert!(!c.ranks.is_empty(), "a crash must stop at least one sub-agent");
+        assert!(c.ranks.iter().all(|r| (1..=self.sub_agents).contains(r)), "ranks must be in 1..={}", self.sub_agents);
+        self.crashes.push(c);
+        self
+    }
+
+    /// Spec 03: turns on heartbeats, failure detection and revocation.
+    pub fn with_reclaim(mut self, detect_ms: u64) -> Self {
+        // An idle sub-agent sends a heartbeat every heartbeat_ms; a timeout below that plus a
+        // round trip would suspect it while alive.
+        let floor = self.heartbeat_ms + 2 * self.root_one_way_ms;
+        assert!(detect_ms > floor, "detection timeout {detect_ms} ms must exceed {floor} ms");
+        self.reclaim = true;
+        self.detect_ms = detect_ms;
+        self
     }
 
     /// Whether the link between sub-agent `sub` (index 0 = rank 1) and the root delivers at time `t`.
@@ -469,6 +559,28 @@ pub struct RunResult {
     /// R5.5: from heal to the cut-off side's first admitted call (Central), first received
     /// top-up with money (Hierarchical) or first sync reply (Optimistic).
     pub recovery: Option<Micros>,
+    /// Spec 03 R5. Stranded money (no live agent can spend it): its peak, its integral over time
+    /// (µ$·s) and a sample every `TIMELINE_STEP` (empty unless the scenario has a crash).
+    pub stranded_peak: Money,
+    pub stranded_integral: f64,
+    pub stranded_timeline: Vec<Money>,
+    /// Over the crashed sub-agents: the longest time from crash to suspicion, and from crash to
+    /// their money being back at the root (None if that never happened).
+    pub detect_time: Option<Micros>,
+    pub reclaim_time: Option<Micros>,
+    /// Reservations charged at their worst case on revocation, and Σ (w − a) of them.
+    pub charged_worst_case: Money,
+    pub charged_excess: Money,
+    pub suspicions: u64,
+    pub false_suspicions: u64,
+    pub replacements: u64,
+    /// Calls admitted for a stale epoch (epochs off), and requests denied as stale (epochs on).
+    pub stale_admissions: u64,
+    pub stale_denials: u64,
+    /// Messages: heartbeats, revocations (with re-sends) and returns of revoked money.
+    pub heartbeats: u64,
+    pub revocation_messages: u64,
+    pub return_messages: u64,
     pub end: Micros,
 }
 
@@ -552,6 +664,10 @@ pub struct Trace {
     pub lost: Vec<(Micros, MsgKind, usize)>,
     /// Spec 02, Central: outbox entries when the root applies them (first time only).
     pub outbox: Vec<TraceOutbox>,
+    /// Spec 03: crash, suspicion, revocation and replacement events: (time, kind, sub-agent, µ$).
+    /// Kinds: "crash", "suspect", "false-suspect", "revoke", "returned", "charged", "replace",
+    /// "stale-denied", "stale-admitted".
+    pub reclaim: Vec<(Micros, &'static str, usize, Money)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,6 +740,44 @@ impl RunResult {
             ("overshoot_at_s", secs(self.overshoot_at)),
         ]
     }
+}
+
+impl RunResult {
+    /// Spec 03 R5 metrics of this run alone. Money in $, time in s; NaN when a time is
+    /// undefined (no crash, or the money never came back).
+    pub fn crash_metrics(&self) -> Vec<(&'static str, f64)> {
+        let usd = |m: Money| m as f64 / 1e6;
+        let secs = |t: Option<Micros>| t.map_or(f64::NAN, |t| t as f64 / 1e6);
+        let b = self.budget as f64;
+        vec![
+            ("stranded_peak_usd", usd(self.stranded_peak)),
+            ("stranded_peak_share", self.stranded_peak as f64 / b),
+            ("stranded_usd_s", self.stranded_integral / 1e6),
+            ("detect_s", secs(self.detect_time)),
+            ("reclaim_s", secs(self.reclaim_time)),
+            ("charged_worst_case_usd", usd(self.charged_worst_case)),
+            ("charged_excess_usd", usd(self.charged_excess)),
+            ("suspicions", self.suspicions as f64),
+            ("false_suspicions", self.false_suspicions as f64),
+            ("replacements", self.replacements as f64),
+            ("stale_admissions", self.stale_admissions as f64),
+            ("stale_denials", self.stale_denials as f64),
+            ("heartbeats", self.heartbeats as f64),
+            ("revocation_messages", self.revocation_messages as f64),
+            ("return_messages", self.return_messages as f64),
+        ]
+    }
+}
+
+/// Spec 03 R5.3: a crash run against the same scenario and seed without the crash.
+pub fn paired_crash_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static str, f64)> {
+    let util = |r: &RunResult| r.spent.min(r.budget) as f64 / r.budget as f64;
+    vec![
+        ("utilization_change", util(run) - util(base)),
+        ("fairness_shortfall_change_usd", (run.fairness_shortfall - base.fairness_shortfall) as f64 / 1e6),
+        ("admitted_change", run.admitted as f64 - base.admitted as f64),
+        ("overshoot_change_usd", (run.overshoot - base.overshoot) as f64 / 1e6),
+    ]
 }
 
 /// Spec 02 R5.1, R5.6, R5.7: a partition run against `base`, the same scenario and seed
@@ -836,6 +990,20 @@ enum Event {
     DrainCheck,
     /// Spec 02, Hierarchical: a top-up request or its grant was lost; the sub-agent's timer fires.
     TopUpTimeout { sub: usize },
+    /// Spec 03: the sub-agent and its workers stop.
+    Crash { sub: usize },
+    /// Spec 03: the sub-agent's heartbeat timer; the heartbeat itself reaching the root.
+    Heartbeat { sub: usize },
+    HeartbeatAtRoot { sub: usize },
+    /// Spec 03: the root checks every second which sub-agents it has not heard from.
+    DetectTick,
+    /// Spec 03, Hierarchical: the root's revocation reaching the sub-agent's ledger; re-sent
+    /// until it arrives. `epoch` is the epoch the ledger moves to.
+    RevokeAtLedger { sub: usize, epoch: u64 },
+    /// Spec 03: money sent back by a revoked ledger reaching the root; re-sent until it arrives.
+    ReturnAtRoot { sub: usize, amount: Money },
+    /// Spec 03: a replacement incarnation of the sub-agent starts.
+    Replace { sub: usize },
 }
 
 /// Heap entry; `seq` breaks ties so runs are deterministic.
@@ -880,6 +1048,22 @@ struct Worker {
     reservation: u64,
     /// Spec 02: the current request has had an unavailability denial (R5.2).
     unavailable_seen: bool,
+    /// Spec 03: the epoch of this worker's incarnation; the worker index it replaces (its row
+    /// in the trace); and whether it has stopped (crashed, or denied as stale).
+    epoch: u64,
+    slot: usize,
+    stopped: bool,
+}
+
+/// Spec 03: an open reservation, tracked by id so that a revocation can charge it at `w`.
+#[derive(Clone, Copy, Debug)]
+struct OpenRes {
+    sub: usize,
+    ledger: usize,
+    worker: usize,
+    worst_case: Money,
+    actual: Money,
+    epoch: u64,
 }
 
 struct Sim<'a> {
@@ -936,6 +1120,21 @@ struct Sim<'a> {
     held: Money,
     held_zero_at: Micros,
     start_recorded: bool,
+    /// Spec 03 state. `track` is on only for scenarios with a crash or reclaim, so specs 01
+    /// and 02 run exactly as before.
+    track: bool,
+    open_res: BTreeMap<u64, OpenRes>,
+    charged: BTreeSet<u64>,
+    crashed: Vec<bool>,
+    crash_at: Vec<Option<Micros>>,
+    epoch: Vec<u64>,
+    last_heard: Vec<Micros>,
+    /// Root side: revoked, and no replacement yet. Ledger side: revoked and not replaced.
+    suspected: Vec<bool>,
+    orphaned: Vec<bool>,
+    returning: Vec<Money>,
+    heartbeat_on: Vec<bool>,
+    stranded_now: Money,
     out: RunResult,
 }
 
@@ -958,6 +1157,9 @@ impl<'a> Sim<'a> {
                     attempt: 0,
                     reservation: 0,
                     unavailable_seen: false,
+                    epoch: 0,
+                    slot: workers.len(),
+                    stopped: false,
                 });
             }
         }
@@ -994,6 +1196,18 @@ impl<'a> Sim<'a> {
             held: 0,
             held_zero_at: 0,
             start_recorded: false,
+            track: !sc.crashes.is_empty() || sc.reclaim,
+            open_res: BTreeMap::new(),
+            charged: BTreeSet::new(),
+            crashed: vec![false; sc.sub_agents],
+            crash_at: vec![None; sc.sub_agents],
+            epoch: vec![0; sc.sub_agents],
+            last_heard: vec![0; sc.sub_agents],
+            suspected: vec![false; sc.sub_agents],
+            orphaned: vec![false; sc.sub_agents],
+            returning: vec![0; sc.sub_agents],
+            heartbeat_on: vec![false; sc.sub_agents],
+            stranded_now: 0,
             out: RunResult {
                 scenario: sc.name,
                 strategy,
@@ -1050,6 +1264,21 @@ impl<'a> Sim<'a> {
                 peak_held: 0,
                 held_drain: None,
                 recovery: None,
+                stranded_peak: 0,
+                stranded_integral: 0.0,
+                stranded_timeline: Vec::new(),
+                detect_time: None,
+                reclaim_time: None,
+                charged_worst_case: 0,
+                charged_excess: 0,
+                suspicions: 0,
+                false_suspicions: 0,
+                replacements: 0,
+                stale_admissions: 0,
+                stale_denials: 0,
+                heartbeats: 0,
+                revocation_messages: 0,
+                return_messages: 0,
                 end: 0,
             },
         };
@@ -1065,7 +1294,26 @@ impl<'a> Sim<'a> {
                 sim.schedule(end + DRAIN_CHECK_AFTER, Event::DrainCheck);
             }
         }
+        if strategy != Strategy::Unconstrained {
+            for c in &sc.crashes {
+                for r in &c.ranks {
+                    sim.schedule(c.at, Event::Crash { sub: r - 1 });
+                }
+            }
+        }
+        if sim.reclaims() {
+            for sub in 0..sc.sub_agents {
+                sim.heartbeat_on[sub] = true;
+                sim.schedule(sc.heartbeat_ms * MS, Event::Heartbeat { sub });
+            }
+            sim.schedule(1_000 * MS, Event::DetectTick);
+        }
         sim
+    }
+
+    /// Spec 03: whether this run detects and revokes (Central and Hierarchical only).
+    fn reclaims(&self) -> bool {
+        self.sc.reclaim && matches!(self.strategy, Strategy::Central | Strategy::Hierarchical)
     }
 
     fn schedule(&mut self, after: Micros, event: Event) {
@@ -1094,13 +1342,21 @@ impl<'a> Sim<'a> {
         // The state before this event is the state at every sample time up to it.
         self.sample_until(next.at);
         self.record_avail_at_start(next.at);
+        if self.track {
+            let until = next.at.min(self.end);
+            self.out.stranded_integral += self.stranded_now as f64 * until.saturating_sub(self.now.min(self.end)) as f64 / 1e6;
+        }
         self.now = next.at;
         self.handle(next.event);
+        if self.track {
+            self.stranded_now = self.stranded();
+            self.out.stranded_peak = self.out.stranded_peak.max(self.stranded_now);
+        }
         if self.is_hard() {
             self.check_safety();
             // Spec 02 R4.1: with partitions, money moves through outboxes, orphaned reservations
             // and un-acknowledged grants; check that none is lost or created at every step.
-            if !self.sc.partitions.is_empty() {
+            if !self.sc.partitions.is_empty() || self.track {
                 self.check_conservation();
             }
         }
@@ -1112,6 +1368,9 @@ impl<'a> Sim<'a> {
         while self.next_sample <= t.min(self.end) {
             let committed = self.ledgers.iter().map(|l| l.reserved + l.spent).sum();
             self.out.timeline.push((self.out.spent, committed));
+            if self.track {
+                self.out.stranded_timeline.push(self.stranded_now);
+            }
             self.next_sample += TIMELINE_STEP;
         }
     }
@@ -1296,6 +1555,7 @@ impl<'a> Sim<'a> {
     fn maybe_request_topup(&mut self, sub: usize) {
         if self.strategy != Strategy::Hierarchical
             || self.now >= self.end
+            || self.crashed[sub]
             || self.topup_pending[sub]
             || self.backing_off[sub]
             || self.ledgers[sub + 1].avail >= 2 * self.sc.max_worst_case()
@@ -1384,6 +1644,12 @@ impl<'a> Sim<'a> {
     }
 
     fn handle(&mut self, event: Event) {
+        // Spec 03: a stopped worker (crashed, or denied as stale) does nothing more.
+        if let Event::Issue { worker } | Event::Decide { worker } | Event::CallEnd { worker } | Event::AdmissionTimeout { worker, .. } = event
+            && self.workers[worker].stopped
+        {
+            return;
+        }
         match event {
             Event::Issue { worker } => {
                 // No new attempts after the run's duration; open calls still finish.
@@ -1426,11 +1692,27 @@ impl<'a> Sim<'a> {
                     }
                     self.out.root_messages += 2; // admission request and reply
                 }
+                // Spec 03 R3.2: a request of an incarnation that was revoked.
+                let stale = self.track && self.workers[worker].epoch < self.epoch[sub];
+                if stale && self.sc.epochs {
+                    self.out.stale_denials += 1;
+                    self.workers[worker].stopped = true;
+                    self.note_reclaim("stale-denied", sub, 0);
+                    return;
+                }
                 self.count_attempt(worker);
                 // A tombstoned id was released before the root saw its request (design 3.1, A4).
                 let tombstoned = self.strategy == Strategy::Central && self.tombs.contains(&self.workers[worker].attempt);
                 if !tombstoned && self.admits(ledger, sub, req.worst_case) {
                     self.workers[worker].reservation = self.workers[worker].attempt;
+                    if self.track {
+                        let (id, epoch) = (self.workers[worker].attempt, self.workers[worker].epoch);
+                        self.open_res.insert(id, OpenRes { sub, ledger, worker, worst_case: req.worst_case, actual: req.actual, epoch });
+                        if stale {
+                            self.out.stale_admissions += 1;
+                            self.note_reclaim("stale-admitted", sub, req.worst_case);
+                        }
+                    }
                     let l = &mut self.ledgers[ledger];
                     l.avail -= req.worst_case;
                     l.reserved += req.worst_case;
@@ -1459,7 +1741,7 @@ impl<'a> Sim<'a> {
                         }
                         w.open_call = Some(t.calls.len());
                         t.calls.push(TraceCall {
-                            worker,
+                            worker: w.slot,
                             admitted: now,
                             settled: 0,
                             worst_case: req.worst_case,
@@ -1480,8 +1762,9 @@ impl<'a> Sim<'a> {
                     let is_false = self.record_if_false_denial(worker, req.worst_case);
                     if let Some(t) = &mut self.trace {
                         let w = &mut self.workers[worker];
+                        let slot = w.slot;
                         let i = *w.open_wait.get_or_insert_with(|| {
-                            t.waits.push(TraceWait { worker, start: now, end: now, denials: 0, false_denials: 0 });
+                            t.waits.push(TraceWait { worker: slot, start: now, end: now, denials: 0, false_denials: 0 });
                             t.waits.len() - 1
                         });
                         t.waits[i].denials += 1;
@@ -1535,6 +1818,10 @@ impl<'a> Sim<'a> {
                 self.schedule(think, Event::Issue { worker });
             }
             Event::Settle { ledger, sub, id, worst_case, actual } => {
+                // Spec 03: a reservation charged at w on revocation is not settled again.
+                if self.track && self.charged.contains(&id) {
+                    return;
+                }
                 // Only Central settles across the link; the others settle at their own ledger.
                 // A lost settlement keeps w reserved at the root and waits in the outbox (R3.5).
                 if ledger == ROOT && self.strategy == Strategy::Central && !self.delivered(sub, MsgKind::Settlement, true) {
@@ -1543,6 +1830,7 @@ impl<'a> Sim<'a> {
                     self.hold(worst_case);
                     return;
                 }
+                self.open_res.remove(&id);
                 self.apply_settlement(ledger, sub, worst_case, actual);
             }
             Event::TopUpAtRoot { sub } => {
@@ -1552,6 +1840,8 @@ impl<'a> Sim<'a> {
                     return;
                 }
                 let size = self.budget / (self.sc.topup_divisor as Money * self.sc.sub_agents as Money);
+                // Spec 03 (task A3's rule): no new money for a revoked sub-agent.
+                let size = if self.track && self.suspected[sub] { 0 } else { size };
                 let amount = size.min(self.ledgers[ROOT].avail);
                 self.ledgers[ROOT].avail -= amount;
                 self.in_flight += amount;
@@ -1587,8 +1877,13 @@ impl<'a> Sim<'a> {
                     }
                     self.unhold(amount);
                 }
-                self.in_flight -= amount;
                 self.topup_pending[sub] = false;
+                // Spec 03 (task A3's rule): money reaching a revoked, unreplaced ledger is sent on.
+                if self.track && self.orphaned[sub] && amount > 0 {
+                    self.send_back(sub, amount);
+                    return;
+                }
+                self.in_flight -= amount;
                 if amount > 0 {
                     self.ledgers[sub + 1].avail += amount;
                     if let Some(t) = &mut self.trace {
@@ -1612,6 +1907,9 @@ impl<'a> Sim<'a> {
                 }
                 let l = self.root_one_way();
                 for sub in 0..self.sc.sub_agents {
+                    if self.crashed[sub] {
+                        continue;
+                    }
                     let own = &self.ledgers[sub + 1];
                     let committed = own.reserved + own.spent;
                     self.out.root_messages += 1;
@@ -1690,7 +1988,7 @@ impl<'a> Sim<'a> {
                 }
             }
             Event::OutboxRetry { sub } => {
-                if self.outbox[sub].is_empty() || self.now >= self.end + OUTBOX_GRACE {
+                if self.outbox[sub].is_empty() || self.now >= self.end + OUTBOX_GRACE || self.crashed[sub] {
                     self.outbox_timer[sub] = false;
                     return;
                 }
@@ -1716,11 +2014,241 @@ impl<'a> Sim<'a> {
                     self.outbox[sub].retain(|e| e.queued > sent);
                 }
             }
+            Event::Crash { sub } => self.crash(sub),
+            Event::Heartbeat { sub } => {
+                if self.crashed[sub] || self.now >= self.end {
+                    self.heartbeat_on[sub] = false;
+                    return;
+                }
+                self.out.heartbeats += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::HeartbeatAtRoot { sub });
+                self.schedule(self.sc.heartbeat_ms * MS, Event::Heartbeat { sub });
+            }
+            Event::HeartbeatAtRoot { sub } => {
+                // A lost heartbeat is simply missing; the root ignores a revoked incarnation's.
+                if self.sc.link_up(sub, self.now) && !self.suspected[sub] {
+                    self.last_heard[sub] = self.now;
+                }
+            }
+            Event::DetectTick => {
+                if self.now >= self.end {
+                    return;
+                }
+                let timeout = self.sc.detect_ms * MS;
+                for sub in 0..self.sc.sub_agents {
+                    if !self.suspected[sub] && self.now.saturating_sub(self.last_heard[sub]) >= timeout {
+                        self.suspect(sub);
+                    }
+                }
+                self.schedule(1_000 * MS, Event::DetectTick);
+            }
+            Event::RevokeAtLedger { sub, epoch } => {
+                if !self.sc.link_up(sub, self.now) {
+                    self.out.revocation_messages += 1;
+                    let l = self.root_one_way();
+                    self.schedule(self.sc.outbox_retry_ms * MS + l, Event::RevokeAtLedger { sub, epoch });
+                    return;
+                }
+                if self.epoch[sub] < epoch {
+                    self.apply_revocation(sub, epoch);
+                }
+            }
+            Event::ReturnAtRoot { sub, amount } => {
+                if !self.sc.link_up(sub, self.now) {
+                    self.out.return_messages += 1;
+                    let l = self.root_one_way();
+                    self.schedule(self.sc.outbox_retry_ms * MS + l, Event::ReturnAtRoot { sub, amount });
+                    return;
+                }
+                self.in_flight -= amount;
+                self.returning[sub] -= amount;
+                self.ledgers[ROOT].avail += amount;
+                self.note_reclaim("returned", sub, amount);
+                if self.returning[sub] == 0 {
+                    self.reclaimed(sub);
+                }
+            }
+            Event::Replace { sub } => self.replace(sub),
             Event::DrainCheck => {
                 let open = self.outbox.iter().map(Vec::len).sum::<usize>() + self.unacked_grants.len() + self.orphans.len();
                 self.out.undrained_after_heal += open as u64;
             }
         }
+    }
+
+    fn note_reclaim(&mut self, kind: &'static str, sub: usize, amount: Money) {
+        if let Some(t) = &mut self.trace {
+            t.reclaim.push((self.now, kind, sub, amount));
+        }
+    }
+
+    /// Spec 03 R5.1: money no live agent can spend. Per crashed sub-agent, until it is replaced:
+    /// what its ledger still holds (available and reserved; Central: its open reservations at
+    /// the root), plus revoked money on its way back to the root.
+    fn stranded(&self) -> Money {
+        (0..self.sc.sub_agents)
+            .filter(|&s| self.crashed[s])
+            .map(|s| {
+                let held = match self.strategy {
+                    Strategy::Central => self.open_res.values().filter(|r| r.sub == s).map(|r| r.worst_case).sum(),
+                    // Optimistic holds no money, but its open reservations stay in the others'
+                    // views of its total: that headroom is lost (Q5).
+                    Strategy::Optimistic | Strategy::Unconstrained => self.ledgers[s + 1].reserved,
+                    _ => self.ledgers[s + 1].avail + self.ledgers[s + 1].reserved,
+                };
+                held + self.returning[s]
+            })
+            .sum()
+    }
+
+    /// Spec 03 R2.1: the sub-agent and every worker of it stop. Open calls never end.
+    fn crash(&mut self, sub: usize) {
+        if self.crashed[sub] {
+            return;
+        }
+        self.crashed[sub] = true;
+        self.crash_at[sub] = Some(self.now);
+        for w in self.workers.iter_mut().filter(|w| w.sub == sub) {
+            w.stopped = true;
+        }
+        self.note_reclaim("crash", sub, 0);
+    }
+
+    /// Spec 03 R3.1: the root suspects `sub`. Central revokes at once (the reservations are at
+    /// the root); Hierarchical sends the revocation to the sub-agent's ledger.
+    fn suspect(&mut self, sub: usize) {
+        self.suspected[sub] = true;
+        self.out.suspicions += 1;
+        if !self.crashed[sub] {
+            self.out.false_suspicions += 1;
+        }
+        if let Some(at) = self.crash_at[sub] {
+            let d = self.now - at;
+            self.out.detect_time = Some(self.out.detect_time.map_or(d, |x| x.max(d)));
+        }
+        self.note_reclaim(if self.crashed[sub] { "suspect" } else { "false-suspect" }, sub, 0);
+        let epoch = self.epoch[sub] + 1;
+        match self.strategy {
+            Strategy::Central => self.apply_revocation(sub, epoch),
+            _ => {
+                self.out.revocation_messages += 1;
+                let l = self.root_one_way();
+                self.schedule(l, Event::RevokeAtLedger { sub, epoch });
+            }
+        }
+    }
+
+    /// Spec 03 R3.2, R3.3, R3.5: at the deciding ledger, move to `epoch`, charge every open
+    /// reservation of an older epoch at its worst case, and send the available balance back.
+    fn apply_revocation(&mut self, sub: usize, epoch: u64) {
+        self.epoch[sub] = epoch;
+        self.note_reclaim("revoke", sub, 0);
+        let ids: Vec<u64> = self.open_res.iter().filter(|(_, r)| r.sub == sub && r.epoch < epoch).map(|(id, _)| *id).collect();
+        for id in ids {
+            let r = self.open_res.remove(&id).expect("listed above");
+            self.charged.insert(id);
+            let l = &mut self.ledgers[r.ledger];
+            l.reserved -= r.worst_case;
+            l.spent += r.worst_case;
+            self.open_slack -= r.worst_case - r.actual;
+            self.out.spent += r.worst_case;
+            self.out.spent_per_sub[sub] += r.worst_case;
+            self.out.charged_worst_case += r.worst_case;
+            self.out.charged_excess += r.worst_case - r.actual;
+            if self.strategy != Strategy::Unconstrained && self.out.spent > self.budget && self.out.overshoot_at.is_none() {
+                self.out.overshoot_at = Some(self.now);
+            }
+            self.note_reclaim("charged", sub, r.worst_case);
+            if let Some(t) = &mut self.trace
+                && let Some(i) = self.workers[r.worker].open_call.take()
+            {
+                t.calls[i].settled = self.now;
+            }
+        }
+        if self.strategy == Strategy::Hierarchical {
+            self.orphaned[sub] = true;
+            let amount = self.ledgers[sub + 1].avail;
+            self.ledgers[sub + 1].avail = 0;
+            if amount > 0 {
+                self.in_flight += amount;
+                self.send_back(sub, amount);
+                return;
+            }
+        }
+        if self.returning[sub] == 0 {
+            self.reclaimed(sub);
+        }
+    }
+
+    /// Money a revoked ledger sends back to the root; already counted in `in_flight`.
+    fn send_back(&mut self, sub: usize, amount: Money) {
+        self.returning[sub] += amount;
+        self.out.return_messages += 1;
+        let l = self.root_one_way();
+        self.schedule(l, Event::ReturnAtRoot { sub, amount });
+    }
+
+    /// Everything of a revoked sub-agent is back at the root.
+    fn reclaimed(&mut self, sub: usize) {
+        if let Some(at) = self.crash_at[sub]
+            && self.crashed[sub]
+        {
+            let d = self.now - at;
+            self.out.reclaim_time = Some(self.out.reclaim_time.map_or(d, |x| x.max(d)));
+        }
+        if let Some(ms) = self.sc.replace_ms
+            && self.suspected[sub]
+        {
+            self.schedule(ms * MS, Event::Replace { sub });
+        }
+    }
+
+    /// Spec 03 R2.3: a new incarnation with the current epoch. Its workers continue the request
+    /// streams of the ones they replace, from the request each was on.
+    fn replace(&mut self, sub: usize) {
+        if !self.suspected[sub] || self.now >= self.end {
+            return;
+        }
+        self.out.replacements += 1;
+        self.note_reclaim("replace", sub, 0);
+        let epoch = self.epoch[sub];
+        let old: Vec<usize> = (0..self.workers.len()).filter(|&w| self.workers[w].sub == sub && self.workers[w].epoch < epoch && self.workers[w].slot == w).collect();
+        for w in old {
+            let src = &self.workers[w];
+            let new = Worker {
+                sub,
+                rng: src.rng.clone(),
+                req: src.req,
+                attempted: false,
+                false_denied: false,
+                early_false_denied: false,
+                open_call: None,
+                open_wait: None,
+                attempt: 0,
+                reservation: 0,
+                unavailable_seen: false,
+                epoch,
+                slot: src.slot,
+                stopped: false,
+            };
+            self.workers.push(new);
+            #[cfg(test)]
+            self.admitted_log.push(Vec::new());
+            let i = self.workers.len() - 1;
+            self.schedule(0, Event::Issue { worker: i });
+        }
+        self.crashed[sub] = false;
+        self.suspected[sub] = false;
+        self.orphaned[sub] = false;
+        self.last_heard[sub] = self.now;
+        if !self.heartbeat_on[sub] {
+            self.heartbeat_on[sub] = true;
+            self.schedule(self.sc.heartbeat_ms * MS, Event::Heartbeat { sub });
+        }
+        self.backing_off[sub] = false;
+        self.topup_pending[sub] = false;
+        self.maybe_request_topup(sub);
     }
 
     /// R3.6: applies an outbox entry at the root at most once per id (acknowledged either way).
@@ -1729,7 +2257,11 @@ impl<'a> Sim<'a> {
             OutboxKind::Settle { worst_case, actual } => {
                 let first = self.applied_ids.insert(entry.id);
                 if first {
-                    self.apply_settlement(ROOT, sub, worst_case, actual);
+                    // Spec 03: charged at w on revocation already; only the hold ends.
+                    if !self.charged.contains(&entry.id) {
+                        self.open_res.remove(&entry.id);
+                        self.apply_settlement(ROOT, sub, worst_case, actual);
+                    }
                     self.unhold(worst_case);
                 }
                 (first, worst_case)
@@ -2542,6 +3074,151 @@ mod tests {
         }
     }
 
+    // ---- spec 03, B2–B7 ---------------------------------------------------
+
+    fn reclaim_two_subs(strategy_has_epochs: bool) -> Scenario {
+        let mut sc = two_subs().with_crash(Crash { ranks: vec![1], at: 10_000_000 }).with_reclaim(30_000);
+        sc.epochs = strategy_has_epochs;
+        sc
+    }
+
+    /// R2, R3.2, R3.5, R5.1, R5.2 by hand: a Hierarchical sub-agent crashes holding money and an
+    /// open call; it is suspected, revoked, the call is charged at w and the balance comes back.
+    #[test]
+    fn hierarchical_crash_revocation_by_hand() {
+        let s = 1_000_000;
+        let sc = reclaim_two_subs(true);
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 1_000_000);
+        let avail0 = sim.ledgers[1].avail;
+        sim.ledgers[1].avail -= 40_000;
+        sim.ledgers[1].reserved += 40_000;
+        sim.open_res.insert(5, OpenRes { sub: 0, ledger: 1, worker: 0, worst_case: 40_000, actual: 25_000, epoch: 0 });
+        sim.now = 10 * s;
+        sim.handle(Event::Crash { sub: 0 });
+        assert!(sim.workers[0].stopped && sim.crashed[0]);
+        assert_eq!(sim.stranded(), avail0);
+        sim.now = 40 * s;
+        sim.suspect(0);
+        assert_eq!((sim.out.suspicions, sim.out.false_suspicions, sim.out.detect_time), (1, 0, Some(30 * s)));
+        sim.now = 40 * s + 20_000;
+        sim.handle(Event::RevokeAtLedger { sub: 0, epoch: 1 });
+        assert_eq!((sim.epoch[0], sim.ledgers[1].avail, sim.ledgers[1].reserved, sim.ledgers[1].spent), (1, 0, 0, 40_000));
+        assert_eq!((sim.out.charged_worst_case, sim.out.charged_excess), (40_000, 15_000));
+        assert_eq!(sim.returning[0], avail0 - 40_000);
+        sim.check_conservation();
+        let root0 = sim.ledgers[ROOT].avail;
+        sim.now = 40 * s + 40_000;
+        sim.handle(Event::ReturnAtRoot { sub: 0, amount: avail0 - 40_000 });
+        assert_eq!(sim.ledgers[ROOT].avail, root0 + avail0 - 40_000);
+        assert_eq!((sim.stranded(), sim.out.reclaim_time), (0, Some(30 * s + 40_000)));
+        sim.check_conservation();
+        // A late settlement of the charged call changes nothing; a repeated revocation neither.
+        sim.handle(Event::Settle { ledger: 1, sub: 0, id: 5, worst_case: 40_000, actual: 25_000 });
+        sim.handle(Event::RevokeAtLedger { sub: 0, epoch: 1 });
+        assert_eq!((sim.ledgers[1].spent, sim.out.spent, sim.epoch[0]), (40_000, 40_000, 1));
+        sim.check_conservation();
+    }
+
+    /// R3.2, R3.7: a request of a revoked incarnation is denied with epochs and stops the
+    /// worker; without epochs it is admitted and counted.
+    #[test]
+    fn stale_requests_with_and_without_epochs() {
+        for epochs in [true, false] {
+            let sc = reclaim_two_subs(epochs);
+            let mut sim = Sim::new(&sc, Strategy::Central, 1, 1_000_000);
+            sim.workers[0].req = req(30_000, 10_000);
+            sim.epoch[0] = 1;
+            sim.workers[0].attempt = 9;
+            sim.handle(Event::Decide { worker: 0 });
+            if epochs {
+                assert_eq!((sim.out.stale_denials, sim.out.admitted, sim.out.attempts), (1, 0, 0));
+                assert!(sim.workers[0].stopped);
+            } else {
+                assert_eq!((sim.out.stale_admissions, sim.out.admitted), (1, 1));
+                assert!(sim.open_res.contains_key(&9));
+            }
+        }
+    }
+
+    /// Task A3's rule: a grant that reaches a revoked, unreplaced ledger is sent back.
+    #[test]
+    fn grant_to_a_revoked_ledger_is_sent_back() {
+        let sc = reclaim_two_subs(true);
+        let mut sim = Sim::new(&sc, Strategy::Hierarchical, 1, 1_000_000);
+        sim.ledgers[ROOT].avail -= 50_000;
+        sim.in_flight += 50_000;
+        sim.topup_pending[0] = true;
+        sim.orphaned[0] = true;
+        let own = sim.ledgers[1].avail;
+        sim.handle(Event::Grant { sub: 0, amount: 50_000, id: 3, resent: false });
+        assert_eq!((sim.ledgers[1].avail, sim.returning[0], sim.in_flight), (own, 50_000, 50_000));
+        sim.check_conservation();
+        sim.handle(Event::ReturnAtRoot { sub: 0, amount: 50_000 });
+        assert_eq!((sim.returning[0], sim.in_flight), (0, 0));
+        sim.check_conservation();
+    }
+
+    /// R3.1, E6: with heartbeats, no sub-agent is suspected without a crash or a partition.
+    #[test]
+    fn no_suspicion_without_a_failure() {
+        for detect in [10_000, 30_000] {
+            let sc = Scenario::skewed().with_reclaim(detect);
+            for st in [Strategy::Central, Strategy::Hierarchical] {
+                let out = simulate(&sc, st, 1, &reference(&sc, 1));
+                assert_eq!(out.suspicions, 0, "{st:?}, detect {detect}");
+                assert!(out.heartbeats > 0);
+            }
+        }
+    }
+
+    /// R1.2: a crash and reclaim leave nothing behind for specs 01 and 02 to change; a scenario
+    /// without them is spec 01's run (compared field by field).
+    #[test]
+    fn no_crash_and_no_reclaim_is_spec_01() {
+        let sc = Scenario::skewed();
+        let r = reference(&sc, 2);
+        for st in Strategy::COMPARED {
+            let a = simulate(&sc, st, 2, &r);
+            let b = simulate(&Scenario::skewed().with_crash(Crash { ranks: vec![1], at: 120_000_000 }).without_crashes(), st, 2, &r);
+            assert_eq!(a, b, "{st:?}");
+        }
+    }
+
+    /// R4: every case of spec 03's protocol, 5 seeds: the hard strategies stay safe and
+    /// conserve money after every event (asserted inside the run); with epochs no stale call is
+    /// admitted; every crashed sub-agent's money is back within 60 s of the crash plus the
+    /// detection timeout.
+    #[test]
+    fn hard_strategies_stay_safe_in_every_crash_case() {
+        for case in crash_protocol() {
+            for seed in 1..=5 {
+                let r = reference(&case.sc, seed);
+                for st in [Strategy::Central, Strategy::StaticQuota, Strategy::Hierarchical] {
+                    let out = simulate(&case.sc, st, seed, &r);
+                    let what = format!("{} / {}, {st:?}, seed {seed}", case.group, case.label);
+                    assert_eq!(out.overshoot, 0, "{what}");
+                    if case.sc.epochs {
+                        assert_eq!(out.stale_admissions, 0, "{what}");
+                    }
+                    let crashes_before_end = case.sc.crashes.iter().any(|c| c.at + case.sc.detect_ms * MS < case.sc.duration_ms * MS);
+                    if case.sc.reclaim && st != Strategy::StaticQuota && crashes_before_end {
+                        let limit = case.sc.detect_ms * MS + DRAIN_CHECK_AFTER;
+                        assert!(out.reclaim_time.is_some_and(|t| t <= limit), "{what}: reclaim {:?}", out.reclaim_time);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crash_protocol_matches_the_design() {
+        let cases = crash_protocol();
+        assert_eq!(cases.len(), 22);
+        assert!(cases.iter().all(|c| !c.label.contains(',')));
+        let fs = cases.iter().filter(|c| c.group == "false suspicion").collect::<Vec<_>>();
+        assert!(fs.iter().all(|c| c.sc.crashes.is_empty() && c.sc.partitions.len() == 1 && c.sc.reclaim));
+    }
+
     // ---- spec 02, B8 -------------------------------------------------------
 
     /// R5.1, R5.6, R5.7 by hand.
@@ -2660,3 +3337,4 @@ mod tests {
         assert_eq!(m["overshoot_max_calls"], 0.0);
     }
 }
+

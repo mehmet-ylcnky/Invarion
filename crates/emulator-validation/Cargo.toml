@@ -47,3 +47,11 @@ harness = false
 [[test]]
 name = "strands_partition"
 harness = false
+
+[[test]]
+name = "reclaim"
+harness = false
+
+[[test]]
+name = "strands_reclaim"
+harness = false
