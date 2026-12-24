@@ -1,0 +1,38 @@
+# Formal evidence for spec 03: sub-agent crash and reclaim
+
+Each result names the strategy it covers. All results are bounded checks on small models, not proofs for every tree and budget.
+
+| Task | Model | Covers | Status |
+|---|---|---|---|
+| A1 | specs 01 and 02, rerun unchanged | Hierarchical, Optimistic, Central's outbox | **done**: every configuration gives its recorded result |
+| A2–A4 | `ReclaimBudget.tla` | Hierarchical with crash, revocation and epochs | to do |
+
+## A1: regression reruns (R7.5)
+
+`rerun-regression.sh` reruns the 10 TLC configurations of specs 01 and 02 unchanged and compares each with its recorded log. New logs go to `regression/<study>/`; the recorded logs are not touched. Spec 02's bound search (`formal/02-partition/find-bound.sh`) is not rerun: `cut-bound.cfg`, which checks the corrected bound, is.
+
+```sh
+cd ~/multi-agent-iam/formal/03-reclaim
+TLA2TOOLS=~/tools/tla2tools.jar sh rerun-regression.sh
+```
+
+**Rule.**
+- **Passing configuration:** the same distinct states and depth, since TLC explored the whole state graph.
+- **Failing configuration:** the same violated property.
+
+The counterexample is not compared: TLC picks a random fingerprint seed and runs 14 workers, so the trace it reports first changes from run to run. The first version of this script also compared trace lengths. It reported three differences (5 → 6, 6 → 7 and 18 → 17 states), each of them the same violation by the same mechanism, so the rule was corrected. Spec 02's `rerun-spec01.sh` still compares lengths, and only matched in its own run by chance.
+
+**Results** (TLC2 2026.12.16, 14 workers, 2026-12-24):
+
+| Study | Config | Recorded | Now |
+|---|---|---|---|
+| 01 | `baseline` | 14,056 states, depth 31 | same |
+| 01 | `baseline-large` | 337,673, depth 41 | same |
+| 01 | `baseline-xl` | 6,069,144, depth 51 | same |
+| 01 | `estimate` | `GlobalBudgetSafety` violated, 5 states | violated, 6 states: reserve 1 for a call of up to 2, reserve 1 at the child, reserve 1 for a call of up to 2, both settle at their worst case |
+| 02 | `nocut` | 319,513, depth 25 | same |
+| 02 | `nocut-global` | `GlobalBudgetSafety` violated, 8 states | violated, 8 states |
+| 02 | `cut` | `OvershootAtMost` violated, 6 states | violated, 7 states: an extra settle before the cut, then the same frozen-view admissions to `B + 3` |
+| 02 | `cut-bound` | 303,838, depth 26 | same |
+| 02 | `outbox` | 50,576, depth 21 | same |
+| 02 | `outbox-notomb` | `Liveness` violated, 18 states | violated, 17 states: the request for id 2 is lost during the cut instead of delayed past its release, and after heal the root again holds id 2 for a sender that gave up, with no tombstone |

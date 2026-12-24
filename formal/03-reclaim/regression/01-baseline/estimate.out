@@ -1,0 +1,99 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 109 and seed 2871370343258818193 with 14 workers on 14 cores with 1820MB heap and 64MB offheap memory [pid: 1903] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/01-baseline/MCHierarchicalBudget.tla
+Parsing file /home/a524573/multi-agent-iam/formal/01-baseline/HierarchicalBudget.tla
+Parsing file /tmp/tlc-9677155938660706022/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-9677155938660706022/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-9677155938660706022/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-9677155938660706022/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-9677155938660706022/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-9677155938660706022/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-9677155938660706022/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module HierarchicalBudget
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCHierarchicalBudget
+Linting of module HierarchicalBudget
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCHierarchicalBudget
+Starting... (2026-12-24 10:46:52)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-24 10:46:52.
+Error: Invariant GlobalBudgetSafety is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ returned = [c |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 2, a |-> 0]
+
+State 2: <Reserve("r",1) line 89, col 5 to line 94, col 68 of module HierarchicalBudget>
+/\ returned = [c |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {[w |-> 1, id |-> 0, r |-> 0]}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 1, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 2, a |-> 0]
+
+State 3: <Reserve("c",1) line 89, col 5 to line 94, col 68 of module HierarchicalBudget>
+/\ returned = [c |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ res = [ c |-> {[w |-> 1, id |-> 0, r |-> 0]},
+  r |-> {[w |-> 1, id |-> 0, r |-> 0]},
+  a |-> {} ]
+/\ nres = [c |-> 1, r |-> 1, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 2, a |-> 0]
+
+State 4: <Reserve("r",2) line 89, col 5 to line 94, col 68 of module HierarchicalBudget>
+/\ returned = [c |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ res = [ c |-> {[w |-> 1, id |-> 0, r |-> 0]},
+  r |-> {[w |-> 1, id |-> 0, r |-> 0], [w |-> 2, id |-> 1, r |-> 1]},
+  a |-> {} ]
+/\ nres = [c |-> 1, r |-> 2, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 1, a |-> 0]
+
+State 5: <Next line 133, col 25 to line 133, col 75 of module HierarchicalBudget>
+/\ returned = [c |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ spent = [c |-> 1, r |-> 0, a |-> 0]
+/\ res = [ c |-> {},
+  r |-> {[w |-> 1, id |-> 0, r |-> 0], [w |-> 2, id |-> 1, r |-> 1]},
+  a |-> {} ]
+/\ nres = [c |-> 1, r |-> 2, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ avail = [c |-> -1, r |-> 1, a |-> 0]
+
+State 6: <Next line 133, col 25 to line 133, col 75 of module HierarchicalBudget>
+/\ returned = [c |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ spent = [c |-> 1, r |-> 2, a |-> 0]
+/\ res = [c |-> {}, r |-> {[w |-> 1, id |-> 0, r |-> 0]}, a |-> {}]
+/\ nres = [c |-> 1, r |-> 2, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ avail = [c |-> -1, r |-> 0, a |-> 0]
+
+1187 states generated, 627 distinct states found, 484 states left on queue.
+The depth of the complete state graph search is 7.
+Finished in 00s at (2026-12-24 10:46:52)
+Trace exploration spec path: ./MCHierarchicalBudget_TTrace_1798105612.tla
