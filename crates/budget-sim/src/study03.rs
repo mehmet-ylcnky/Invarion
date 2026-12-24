@@ -317,7 +317,8 @@ fn viz(cases: &[PartitionCase], results: &[Vec<Vec<Run>>], seeds: u64) -> String
 }
 
 /// Event log of seed `TRACE_SEED`, all strategies, of the traced cases (R6.4). Spec 02's records
-/// plus crashes `[[ranks], at]` and reclaim events `[time, kind, sub-agent, µ$]`. Times in ms.
+/// plus crashes `[[ranks], at]`, reclaim events `[time, kind, sub-agent, µ$]` and stranded money
+/// every 10 s (µ$). Times in ms.
 fn trace_json(cases: &[PartitionCase]) -> String {
     let kinds: Vec<String> = MsgKind::ALL.iter().map(|k| json_str(&format!("{k:?}"))).collect();
     let mut out = format!("{{\"seed\":{TRACE_SEED},\"lost_kinds\":[{}],\"cases\":{{", kinds.join(","));
@@ -348,19 +349,21 @@ fn trace_json(cases: &[PartitionCase]) -> String {
             if sc.reclaim { sc.detect_ms.to_string() } else { "null".into() }
         );
         for (si, s) in Strategy::COMPARED.iter().enumerate() {
-            let (_, t) = simulate_traced(sc, *s, TRACE_SEED, &r);
+            let (res, t) = simulate_traced(sc, *s, TRACE_SEED, &r);
             if si > 0 {
                 out.push(',');
             }
             let lost: Vec<String> = t.lost.iter().map(|(at, kind, sub)| format!("[{},{},{sub}]", ms(*at), *kind as usize)).collect();
             let reclaim: Vec<String> = t.reclaim.iter().map(|(at, kind, sub, amount)| format!("[{},{},{sub},{amount}]", ms(*at), json_str(kind))).collect();
+            let stranded: Vec<String> = res.stranded_timeline.iter().map(|x| x.to_string()).collect();
             let _ = write!(
                 out,
-                "{}:{{{},\"lost\":[{}],\"reclaim\":[{}]}}",
+                "{}:{{{},\"lost\":[{}],\"reclaim\":[{}],\"stranded\":[{}]}}",
                 json_str(&format!("{s:?}")),
                 trace_fields(&t),
                 lost.join(","),
-                reclaim.join(",")
+                reclaim.join(","),
+                stranded.join(",")
             );
         }
         out.push_str("}}");
