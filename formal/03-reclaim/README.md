@@ -5,7 +5,8 @@ Each result names the strategy it covers. All results are bounded checks on smal
 | Task | Model | Covers | Status |
 |---|---|---|---|
 | A1 | specs 01 and 02, rerun unchanged | Hierarchical, Optimistic, Central's outbox | **done**: every configuration gives its recorded result |
-| A2–A4 | `ReclaimBudget.tla` | Hierarchical with crash, revocation and epochs | to do |
+| A2 | `ReclaimBudget.tla`, `MCReclaimBudget.tla` | Hierarchical with crash, revocation and epochs | **done**: model written; parses; smoke check passes |
+| A3–A4 | `reclaim*.cfg` | Hierarchical | to do |
 
 ## A1: regression reruns (R7.5)
 
@@ -36,3 +37,31 @@ The counterexample is not compared: TLC picks a random fingerprint seed and runs
 | 02 | `cut-bound` | 303,838, depth 26 | same |
 | 02 | `outbox` | 50,576, depth 21 | same |
 | 02 | `outbox-notomb` | `Liveness` violated, 18 states | violated, 17 states: the same mechanism with other details. The request for id 1 is lost during the cut; id 2's request is delayed past its own release, as before, and after heal the root holds id 2 for a sender that gave up, with no tombstone |
+
+## A2: the model (R7.1)
+
+`ReclaimBudget.tla` is spec 01's `HierarchicalBudget.tla` plus crash, revocation and epochs. Spec 01's file is not changed. `MCReclaimBudget.tla` binds the same tree, r → a → c.
+
+| Addition | Meaning |
+|---|---|
+| `epoch[n]` | the ledger's epoch; the root's stays 0, because the root is never revoked |
+| `live[n]` | the epochs of the incarnations still running at `n`; starts as `{0}` |
+| `Reserve(n, w, e)` | incarnation `e` asks to admit a call; with `Epochs = TRUE` only if `e = epoch[n]`. Each reservation records its epoch |
+| `Crash(c, e)` | incarnation `e` of `c` stops for good; its open reservations stay |
+| `Revoke(c)` | enabled at any time, so it covers a real crash and a false suspicion. In one step at `c`'s ledger: `epoch[c] + 1`, and `c`'s whole `avail` goes back through `returned[c]`. The parent learns it through `SyncUp`, so it is in flight until then. Open reservations stay |
+| `Restart(c)` | a replacement: a new incarnation with `c`'s current epoch |
+| `Settle` | unchanged, and allowed for reservations of any epoch. Its range `a ∈ 0..w` covers both a late settlement and the root charging a revoked reservation at `w` |
+| `stale` | ghost flag, set when a call is admitted for an epoch that is no longer current. `NoStaleAdmit == ~stale` |
+
+Only admissions carry epochs, because `NoStaleAdmit` is about who may start a call. A stale incarnation's `Delegate` and `Return` only move money between ledgers, which the budget invariants cover either way.
+
+**Smoke check** (`smoke.cfg`, smallest bounds: `B = 1`, `MaxW = 1`, `MaxRes = 1`, `MaxCounter = 2`, `MaxEpoch = 1`): SANY parses both modules. With `Epochs = TRUE`, TLC explores 23,296 distinct states, depth 29, and every invariant holds. The real checks, with spec 01's bounds, are task A3.
+
+**Found while checking that the stale case is reachable** (`Epochs = FALSE`, same bounds, one worker): TLC's 5-state trace is
+
+1. the root delegates 1 to `a`;
+2. the root revokes `a` before the delegation arrives, so `a`'s ledger has nothing to return;
+3. the delegation arrives at the revoked ledger;
+4. `a`'s old incarnation reserves it.
+
+So money that is in flight to a node when it is revoked lands in the revoked ledger. With epochs it is safe there, but only a replacement or another revocation can use it. This is a stranding case for the liveness check (task A4), and the simulator's revocation must handle a grant in flight at revocation time (task B4).
