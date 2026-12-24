@@ -6,9 +6,10 @@
 //!
 //! With `--study 02` it runs spec 02's partition protocol instead (see `study02.rs`).
 //!
-//! Usage: cargo run --release -p budget-sim -- [--study 01|02] [--seeds N] [--out DIR]
+//! Usage: cargo run --release -p budget-sim -- [--study 01|02|03] [--seeds N] [--out DIR]
 
 mod study02;
+mod study03;
 
 use budget_sim::{Micros, RunResult, Scenario, Strategy, Trace, mean_ci95, reference, simulate, simulate_traced};
 use std::fmt::Write as _;
@@ -56,7 +57,8 @@ fn parse_args() -> Result<Args, String> {
                 args.study = match it.next().as_deref() {
                     Some("1" | "01") => 1,
                     Some("2" | "02") => 2,
-                    v => return Err(format!("--study: expected 01 or 02, got {v:?}")),
+                    Some("3" | "03") => 3,
+                    v => return Err(format!("--study: expected 01, 02 or 03, got {v:?}")),
                 }
             }
             "--seeds" => {
@@ -68,12 +70,16 @@ fn parse_args() -> Result<Args, String> {
             }
             "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a value")?)),
             "-h" | "--help" => {
-                return Err("usage: budget-sim [--study 01|02 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
+                return Err("usage: budget-sim [--study 01|02|03 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let folder = if args.study == 1 { "01-central-vs-local-baseline" } else { "02-network-partition" };
+    let folder = match args.study {
+        1 => "01-central-vs-local-baseline",
+        2 => "02-network-partition",
+        _ => "03-subagent-crash-reclaim",
+    };
     args.out = out.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/simulations").join(folder));
     Ok(args)
 }
@@ -162,6 +168,9 @@ fn main() -> ExitCode {
     };
     if args.study == 2 {
         return study02::main(&args.out, args.seeds);
+    }
+    if args.study == 3 {
+        return study03::main(&args.out, args.seeds);
     }
     let started = Instant::now();
     let cases = cases();
