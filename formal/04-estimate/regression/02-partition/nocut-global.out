@@ -1,0 +1,105 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 70 and seed -7565374911747091208 with 14 workers on 14 cores with 1820MB heap and 64MB offheap memory [pid: 4946] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/02-partition/MCOptimisticBudget.tla
+Parsing file /home/a524573/multi-agent-iam/formal/02-partition/OptimisticBudget.tla
+Parsing file /tmp/tlc-3579281774703212077/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-3579281774703212077/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-3579281774703212077/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-3579281774703212077/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-3579281774703212077/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-3579281774703212077/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-3579281774703212077/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module OptimisticBudget
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCOptimisticBudget
+Linting of module OptimisticBudget
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCOptimisticBudget
+Starting... (2026-12-25 12:41:08)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 12:41:09.
+Error: Invariant GlobalBudgetSafety is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ sinceSync = [s1 |-> 0, s2 |-> 0]
+/\ spent = [s1 |-> 0, s2 |-> 0]
+/\ res = [s1 |-> {}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 0, s2 |-> 0]
+/\ cut = FALSE
+
+State 2: <Admit("s1",1) line 78, col 5 to line 84, col 42 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 1, s2 |-> 0]
+/\ spent = [s1 |-> 0, s2 |-> 0]
+/\ res = [s1 |-> {[id |-> 0, w |-> 1]}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 1, s2 |-> 0]
+/\ cut = FALSE
+
+State 3: <Next line 108, col 24 to line 108, col 74 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 1, s2 |-> 0]
+/\ spent = [s1 |-> 1, s2 |-> 0]
+/\ res = [s1 |-> {}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 1, s2 |-> 0]
+/\ cut = FALSE
+
+State 4: <Sync("s1") line 94, col 5 to line 97, col 46 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 0, s2 |-> 0]
+/\ spent = [s1 |-> 1, s2 |-> 0]
+/\ res = [s1 |-> {}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 1, s2 |-> 0]
+/\ cut = FALSE
+
+State 5: <Admit("s1",2) line 78, col 5 to line 84, col 42 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 1, s2 |-> 0]
+/\ spent = [s1 |-> 1, s2 |-> 0]
+/\ res = [s1 |-> {[id |-> 1, w |-> 2]}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 2, s2 |-> 0]
+/\ cut = FALSE
+
+State 6: <Next line 108, col 24 to line 108, col 74 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 1, s2 |-> 0]
+/\ spent = [s1 |-> 3, s2 |-> 0]
+/\ res = [s1 |-> {}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 2, s2 |-> 0]
+/\ cut = FALSE
+
+State 7: <Admit("s2",2) line 78, col 5 to line 84, col 42 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 1, s2 |-> 1]
+/\ spent = [s1 |-> 3, s2 |-> 0]
+/\ res = [s1 |-> {}, s2 |-> {[id |-> 0, w |-> 2]}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 2, s2 |-> 1]
+/\ cut = FALSE
+
+State 8: <Next line 108, col 24 to line 108, col 74 of module OptimisticBudget>
+/\ sinceSync = [s1 |-> 1, s2 |-> 1]
+/\ spent = [s1 |-> 3, s2 |-> 2]
+/\ res = [s1 |-> {}, s2 |-> {}]
+/\ k0 = 0
+/\ known = [s1 |-> 0, s2 |-> 0]
+/\ nres = [s1 |-> 2, s2 |-> 1]
+/\ cut = FALSE
+
+9231 states generated, 3489 distinct states found, 2080 states left on queue.
+The depth of the complete state graph search is 9.
+Finished in 00s at (2026-12-25 12:41:09)
+Trace exploration spec path: ./MCOptimisticBudget_TTrace_1798198868.tla
