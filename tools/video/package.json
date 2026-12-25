@@ -4,6 +4,6 @@
   "description": "Records a simulation presentation as a narrated video",
   "type": "module",
   "dependencies": {
-    "playwright": "1.49.1"
+    "playwright": "1.55.1"
   }
 }
