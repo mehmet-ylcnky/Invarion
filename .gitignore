@@ -14,6 +14,8 @@ docs/simulations/02-network-partition/*
 !docs/simulations/02-network-partition/*.md
 docs/simulations/03-subagent-crash-reclaim/*
 !docs/simulations/03-subagent-crash-reclaim/*.md
+docs/simulations/04-reservation-estimation-error/*
+!docs/simulations/04-reservation-estimation-error/*.md
 # Narration scripts for video recordings stay local (after the rule above, so they stay ignored).
 docs/simulations/*/transcript*.md
 docs/simulations/*/video/

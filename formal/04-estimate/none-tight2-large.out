@@ -1,0 +1,105 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 3 and seed -2936489021330586324 with 14 workers on 14 cores with 7282MB heap and 64MB offheap memory [pid: 6909] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/04-estimate/MCEstimateBudget.tla
+Parsing file /home/a524573/multi-agent-iam/formal/04-estimate/EstimateBudget.tla
+Parsing file /tmp/tlc-14181182411147849369/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-14181182411147849369/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-14181182411147849369/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-14181182411147849369/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-14181182411147849369/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-14181182411147849369/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-14181182411147849369/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module EstimateBudget
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCEstimateBudget
+Linting of module EstimateBudget
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCEstimateBudget
+Starting... (2026-12-25 12:55:00)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 12:55:00.
+Error: Invariant OvershootAtMost is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ spent = 0
+/\ ncalls = 0
+/\ open = {}
+/\ avail = 4
+
+State 2: <Admit(3) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 0
+/\ ncalls = 1
+/\ open = {[w |-> 3, id |-> 0]}
+/\ avail = 4
+
+State 3: <Admit(3) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 0
+/\ ncalls = 2
+/\ open = {[w |-> 3, id |-> 0], [w |-> 3, id |-> 1]}
+/\ avail = 4
+
+State 4: <Admit(3) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 0
+/\ ncalls = 3
+/\ open = {[w |-> 3, id |-> 0], [w |-> 3, id |-> 1], [w |-> 3, id |-> 2]}
+/\ avail = 4
+
+State 5: <Admit(3) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 0
+/\ ncalls = 4
+/\ open = { [w |-> 3, id |-> 0],
+  [w |-> 3, id |-> 1],
+  [w |-> 3, id |-> 2],
+  [w |-> 3, id |-> 3] }
+/\ avail = 4
+
+State 6: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 3
+/\ ncalls = 4
+/\ open = {[w |-> 3, id |-> 1], [w |-> 3, id |-> 2], [w |-> 3, id |-> 3]}
+/\ avail = 1
+
+State 7: <Admit(3) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 3
+/\ ncalls = 5
+/\ open = { [w |-> 3, id |-> 1],
+  [w |-> 3, id |-> 2],
+  [w |-> 3, id |-> 3],
+  [w |-> 3, id |-> 4] }
+/\ avail = 1
+
+State 8: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 6
+/\ ncalls = 5
+/\ open = {[w |-> 3, id |-> 2], [w |-> 3, id |-> 3], [w |-> 3, id |-> 4]}
+/\ avail = -2
+
+State 9: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 9
+/\ ncalls = 5
+/\ open = {[w |-> 3, id |-> 3], [w |-> 3, id |-> 4]}
+/\ avail = -5
+
+State 10: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 12
+/\ ncalls = 5
+/\ open = {[w |-> 3, id |-> 3]}
+/\ avail = -8
+
+State 11: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 15
+/\ ncalls = 5
+/\ open = {}
+/\ avail = -11
+
+136225 states generated, 14197 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 13.
+Finished in 00s at (2026-12-25 12:55:00)
+Trace exploration spec path: ./MCEstimateBudget_TTrace_1798199699.tla

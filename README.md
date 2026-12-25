@@ -50,7 +50,7 @@ A central counter is a real contender, not a strawman. LLM calls take seconds an
 | 01 | Central vs local baseline | With no failures, what do central and local enforcement cost and lose? | **done**: [report](docs/simulations/01-central-vs-local-baseline/report.md) |
 | 02 | Network partition | Who can still spend while cut off, and does anyone overspend? | **done**: [report](docs/simulations/02-network-partition/report.md) |
 | 03 | Sub-agent crash and reclaim | Can a crashed agent's budget be reused safely, even if it was only slow? | **done**: [report](docs/simulations/03-subagent-crash-reclaim/report.md) |
-| 04 | Reservation estimation error | What does worst-case reservation cost, and what if the ledger's token bound or prices are wrong? | planned |
+| 04 | Reservation estimation error | What does worst-case reservation cost, and what if the ledger's token bound or prices are wrong? | **done**: [report](docs/simulations/04-reservation-estimation-error/report.md) |
 | 05 | Uncertain outcome | What if a call times out after it actually succeeded? | planned |
 | 06 | Duplicate and retried requests | Is a retried call admitted and charged exactly once? | planned |
 | 07 | Runaway and compromised agents | When one agent loops or is hijacked, does the shared budget protect the rest of the team, and can an agent that bypasses the plugin still be stopped? | planned |
