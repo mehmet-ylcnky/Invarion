@@ -16,6 +16,8 @@ docs/simulations/03-subagent-crash-reclaim/*
 !docs/simulations/03-subagent-crash-reclaim/*.md
 docs/simulations/04-reservation-estimation-error/*
 !docs/simulations/04-reservation-estimation-error/*.md
+docs/simulations/05-uncertain-outcome/*
+!docs/simulations/05-uncertain-outcome/*.md
 # Narration scripts for video recordings stay local (after the rule above, so they stay ignored).
 docs/simulations/*/transcript*.md
 docs/simulations/*/video/

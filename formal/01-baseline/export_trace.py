@@ -267,11 +267,30 @@ def export_spec04(folder):
     return {"runs": runs, "traces": traces}, f"{len(runs)} runs, {len(traces)} counterexamples"
 
 
+def export_spec05(folder):
+    """Spec 05: spec 04's layout, with study 04's regression logs too."""
+    groups = [("", folder, True)] + [(f"regression/{s}/", folder / "regression" / s, False) for s in ("01-baseline", "02-partition", "03-reclaim", "04-estimate")]
+    runs, traces = [], {}
+    for prefix, path, with_traces in groups:
+        logs = sorted(path.glob("*.out"))
+        if not logs:
+            sys.exit(f"no TLC logs in {path}; run TLC first (README.md)")
+        for log in logs:
+            name = prefix + log.stem
+            text = log.read_text(encoding="utf-8")
+            runs.append(run_summary(text, name))
+            t = trace(text, name) if with_traces else None
+            if t is not None:
+                traces[name] = t
+    return {"runs": runs, "traces": traces}, f"{len(runs)} runs, {len(traces)} counterexamples"
+
+
 STUDIES = {
     "01-baseline": ("01-central-vs-local-baseline", export_spec01),
     "02-partition": ("02-network-partition", export_spec02),
     "03-reclaim": ("03-subagent-crash-reclaim", export_spec03),
     "04-estimate": ("04-reservation-estimation-error", export_spec04),
+    "05-outcome": ("05-uncertain-outcome", export_spec05),
 }
 
 
