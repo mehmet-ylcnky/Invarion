@@ -1,0 +1,75 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 37 and seed -6834469831572913038 with 14 workers on 14 cores with 3641MB heap and 64MB offheap memory [pid: 33603] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/05-outcome/MCUncertainOutcome.tla
+Parsing file /home/a524573/multi-agent-iam/formal/05-outcome/UncertainOutcome.tla
+Parsing file /tmp/tlc-1260845443688434385/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-1260845443688434385/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-1260845443688434385/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-1260845443688434385/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-1260845443688434385/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-1260845443688434385/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-1260845443688434385/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module UncertainOutcome
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCUncertainOutcome
+Linting of module UncertainOutcome
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCUncertainOutcome
+Starting... (2026-12-25 17:29:36)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 17:29:36.
+Error: Invariant BillSafety is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ spent = 0
+/\ net = {}
+/\ ncalls = 0
+/\ calls = {}
+/\ avail = 2
+/\ billed = 0
+
+State 2: <Admit(1) line 50, col 5 to line 56, col 39 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {}
+/\ ncalls = 1
+/\ calls = {[w |-> 1, st |-> "run", b |-> 0, id |-> 0]}
+/\ avail = 1
+/\ billed = 0
+
+State 3: <Next line 107, col 8 to line 107, col 83 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 1, id |-> 0]}
+/\ ncalls = 1
+/\ calls = {[w |-> 1, st |-> "rel", b |-> 1, id |-> 0]}
+/\ avail = 2
+/\ billed = 1
+
+State 4: <Admit(2) line 50, col 5 to line 56, col 39 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 1, id |-> 0]}
+/\ ncalls = 2
+/\ calls = { [w |-> 1, st |-> "rel", b |-> 1, id |-> 0],
+  [w |-> 2, st |-> "run", b |-> 0, id |-> 1] }
+/\ avail = 0
+/\ billed = 1
+
+State 5: <Next line 106, col 8 to line 106, col 53 of module UncertainOutcome>
+/\ spent = 2
+/\ net = {[b |-> 1, id |-> 0]}
+/\ ncalls = 2
+/\ calls = { [w |-> 1, st |-> "rel", b |-> 1, id |-> 0],
+  [w |-> 2, st |-> "done", b |-> 2, id |-> 1] }
+/\ avail = 0
+/\ billed = 3
+
+546 states generated, 406 distinct states found, 232 states left on queue.
+The depth of the complete state graph search is 7.
+Finished in 01s at (2026-12-25 17:29:36)
+Trace exploration spec path: ./MCUncertainOutcome_TTrace_1798216175.tla

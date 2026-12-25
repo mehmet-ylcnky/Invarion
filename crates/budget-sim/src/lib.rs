@@ -89,6 +89,35 @@ pub struct Scenario {
     /// Spec 04 R1.4: the max_tokens the ledger uses for w; None = `max_tokens`. The output
     /// distribution does not depend on it.
     pub output_cap: Option<u64>,
+    /// Spec 05 R2: per mille of admitted calls whose worker never learns the outcome (0: none).
+    pub unknown_permille: u64,
+    /// Spec 05 R2.2: % of uncertain calls that ran (and are billed).
+    pub ran_pct: u64,
+    /// Spec 05 R2.3: the worker of an uncertain call sees a timeout this long after admission.
+    pub call_timeout_ms: u64,
+    /// Spec 05 R2.5: a usage record reaches the deciding ledger this long after the call ends;
+    /// % of records that never arrive.
+    pub record_ms: u64,
+    pub missing_pct: u64,
+    /// Spec 05 R3.3: Reconcile waits this long after the timeout before it releases a hold.
+    pub deadline_ms: u64,
+    /// Spec 05 R2.4: the worker retries an uncertain call's request.
+    pub retry_unknown: bool,
+    /// Spec 05 R3: what the ledger does at an uncertain call's timeout.
+    pub outcome: OutcomePolicy,
+}
+
+/// Spec 05 R3: the ledger's rule for a call whose outcome its worker never learned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomePolicy {
+    /// Free the hold, charge nothing, ignore records (Agensh).
+    Release,
+    /// Charge the hold (study 03).
+    WorstCase,
+    /// Keep the hold until the usage record (settle at its cost) or the deadline (release).
+    Reconcile,
+    /// Free the hold; charge the record's cost when it arrives.
+    ReleaseCorrect,
 }
 
 /// Spec 04 R2: how much a ledger holds when it admits a call. Quantiles in per mille.
@@ -207,6 +236,75 @@ pub fn crash_protocol() -> Vec<PartitionCase> {
         sc.replace_ms = Some(10_000);
         sc.epochs = epochs;
         add("false suspicion", format!("busiest cut off 120-420 s / epochs {}", if epochs { "on" } else { "off" }), sc);
+    }
+    list
+}
+
+/// Spec 05's protocol (design 3.2). Each case's paired run is `sc.with_known_outcomes()`.
+pub fn outcome_protocol() -> Vec<PartitionCase> {
+    use OutcomePolicy::{Reconcile, Release, ReleaseCorrect, WorstCase};
+    let label = |p: OutcomePolicy| match p {
+        Release => "release",
+        WorstCase => "worst case",
+        Reconcile => "reconcile",
+        ReleaseCorrect => "release then correct",
+    };
+    let base = |mut sc: Scenario, p: OutcomePolicy| {
+        sc.unknown_permille = 50;
+        sc.outcome = p;
+        sc
+    };
+    let all = [Release, WorstCase, Reconcile, ReleaseCorrect];
+    let mut list = Vec::new();
+    let mut add = |group, label: String, sc| list.push(PartitionCase { group, label, sc });
+    for p in all {
+        add("policy", label(p).to_string(), base(Scenario::skewed(), p));
+    }
+    for p in all {
+        add("policy uniform", format!("uniform / {}", label(p)), base(Scenario::uniform(), p));
+    }
+    for pm in [10, 200] {
+        for p in all {
+            let mut sc = base(Scenario::skewed(), p);
+            sc.unknown_permille = pm;
+            add("share uncertain", format!("p {}% / {}", pm / 10, label(p)), sc);
+        }
+    }
+    for ran in [10, 90] {
+        for p in [Release, WorstCase, Reconcile] {
+            let mut sc = base(Scenario::skewed(), p);
+            sc.ran_pct = ran;
+            add("share ran", format!("ran {ran}% / {}", label(p)), sc);
+        }
+    }
+    for r in [10, 300, 900] {
+        for p in [Reconcile, ReleaseCorrect] {
+            let mut sc = base(Scenario::skewed(), p);
+            sc.record_ms = r * 1_000;
+            sc.deadline_ms = (r + 60) * 1_000;
+            add("record delay", format!("record {r} s / {}", label(p)), sc);
+        }
+    }
+    let mut sc = base(Scenario::skewed(), Reconcile);
+    sc.record_ms = 300_000;
+    sc.deadline_ms = 60_000;
+    add("short deadline", "record 300 s deadline 60 s / reconcile".into(), sc);
+    for p in [Reconcile, ReleaseCorrect] {
+        let mut sc = base(Scenario::skewed(), p);
+        sc.missing_pct = 10;
+        add("missing records", format!("missing 10% / {}", label(p)), sc);
+    }
+    for p in [Release, WorstCase, Reconcile] {
+        let mut sc = base(Scenario::skewed(), p);
+        sc.retry_unknown = false;
+        add("no retry", format!("no retry / {}", label(p)), sc);
+    }
+    for t in [35, 180] {
+        for p in [ReleaseCorrect, Reconcile] {
+            let mut sc = base(Scenario::skewed(), p);
+            sc.call_timeout_ms = t * 1_000;
+            add("timeout", format!("timeout {t} s / {}", label(p)), sc);
+        }
     }
     list
 }
@@ -333,6 +431,14 @@ impl Scenario {
             ledger_price_pct: 100,
             price_rise: None,
             output_cap: None,
+            unknown_permille: 0,
+            ran_pct: 50,
+            call_timeout_ms: 60_000,
+            record_ms: 60_000,
+            missing_pct: 0,
+            deadline_ms: 120_000,
+            retry_unknown: true,
+            outcome: OutcomePolicy::Reconcile,
         }
     }
 
@@ -430,6 +536,19 @@ impl Scenario {
     /// Spec 04 R4.1: whether every hold covers its call's bill, so study 01's checks apply.
     pub fn estimate_safe(&self) -> bool {
         self.policy == Policy::WorstCase && self.input_bound_pct >= 100 && self.ledger_price_pct >= 100 && self.price_rise.is_none()
+    }
+
+    /// Spec 05 R4.2: whether the provider's bill is bounded by B: no uncertain calls, Worst
+    /// case, or Reconcile with a deadline at least the record delay and no missing record.
+    pub fn outcome_safe(&self) -> bool {
+        self.unknown_permille == 0
+            || self.outcome == OutcomePolicy::WorstCase
+            || (self.outcome == OutcomePolicy::Reconcile && self.deadline_ms >= self.record_ms && self.missing_pct == 0)
+    }
+
+    /// Spec 05 R1.3: the paired run, in which every outcome is known.
+    pub fn with_known_outcomes(&self) -> Self {
+        Self { unknown_permille: 0, ..self.clone() }
     }
 
     /// Spec 04: study 01's rule exactly (any cap): `next_request`'s values stand.
@@ -728,6 +847,22 @@ pub struct RunResult {
     pub ledger_shortfall: Money,
     pub overdrawn_ledgers: u64,
     pub overdrawn: Money,
+    /// Spec 05 R5: the provider's bill; uncertain calls, those that ran, their retries and the
+    /// bill of those retried after running; missing records and late charges; Σ over uncertain
+    /// calls of max(0, charged − billed) and max(0, billed − charged); money held for uncertain
+    /// calls after their timeout (peak, integral in µ$·s); Σ time from timeout to resolution.
+    pub billed: Money,
+    pub uncertain: u64,
+    pub uncertain_ran: u64,
+    pub retries_unknown: u64,
+    pub duplicate_cost: Money,
+    pub missing_records: u64,
+    pub late_charges: u64,
+    pub overcharge: Money,
+    pub undercharge: Money,
+    pub unknown_held_peak: Money,
+    pub unknown_held_integral: f64,
+    pub resolution_time: Micros,
     /// Messages: heartbeats, revocations (with re-sends) and returns of revoked money.
     pub heartbeats: u64,
     pub revocation_messages: u64,
@@ -819,6 +954,24 @@ pub struct Trace {
     /// Kinds: "crash", "suspect", "false-suspect", "revoke", "returned", "charged", "replace",
     /// "stale-denied", "stale-admitted".
     pub reclaim: Vec<(Micros, &'static str, usize, Money)>,
+    /// Spec 05: every uncertain call when it is resolved.
+    pub unknown: Vec<TraceUnknown>,
+}
+
+/// Spec 05: an uncertain call: its worker row, admission, the ledger's timeout, whether it ran,
+/// when its record arrived (if it did), when and how it was resolved, and what was charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceUnknown {
+    pub worker: usize,
+    pub admitted: Micros,
+    pub timeout: Micros,
+    pub ran: bool,
+    pub record: Option<Micros>,
+    pub resolved: Micros,
+    pub how: &'static str,
+    pub held: Money,
+    pub actual: Money,
+    pub charged: Money,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -894,6 +1047,33 @@ impl RunResult {
 }
 
 impl RunResult {
+    /// Spec 05 R5 metrics of this run alone. Money in $, time in s.
+    pub fn outcome_metrics(&self) -> Vec<(&'static str, f64)> {
+        let usd = |m: Money| m as f64 / 1e6;
+        let ratio = |a: f64, b: f64| if b == 0.0 { f64::NAN } else { a / b };
+        let b = self.budget as f64;
+        let over = (self.billed - self.budget).max(0);
+        vec![
+            ("billed_usd", usd(self.billed)),
+            ("charged_usd", usd(self.spent)),
+            ("utilization_billed", ratio(self.billed.min(self.budget) as f64, b)),
+            ("overshoot_billed_usd", usd(over)),
+            ("overshoot_billed_share", ratio(over as f64, b)),
+            ("overshot_billed", f64::from(u8::from(over > 0))),
+            ("overcharge_usd", usd(self.overcharge)),
+            ("undercharge_usd", usd(self.undercharge)),
+            ("unknown_held_peak_usd", usd(self.unknown_held_peak)),
+            ("unknown_held_usd_s", self.unknown_held_integral / 1e6),
+            ("resolution_s", ratio(self.resolution_time as f64 / 1e6, self.uncertain as f64)),
+            ("uncertain", self.uncertain as f64),
+            ("uncertain_ran", self.uncertain_ran as f64),
+            ("retries_unknown", self.retries_unknown as f64),
+            ("duplicate_cost_usd", usd(self.duplicate_cost)),
+            ("missing_records", self.missing_records as f64),
+            ("late_charges", self.late_charges as f64),
+        ]
+    }
+
     /// Spec 04 R5 metrics of this run alone. Money in $.
     pub fn estimate_metrics(&self) -> Vec<(&'static str, f64)> {
         let usd = |m: Money| m as f64 / 1e6;
@@ -947,6 +1127,18 @@ pub fn paired_crash_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static 
         ("fairness_shortfall_change_usd", (run.fairness_shortfall - base.fairness_shortfall) as f64 / 1e6),
         ("admitted_change", run.admitted as f64 - base.admitted as f64),
         ("overshoot_change_usd", (run.overshoot - base.overshoot) as f64 / 1e6),
+    ]
+}
+
+/// Spec 05 R5.6: a run against `base`, the same scenario and seed with every outcome known.
+pub fn paired_outcome_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static str, f64)> {
+    let util = |r: &RunResult| r.billed.min(r.budget) as f64 / r.budget as f64;
+    let over = |r: &RunResult| (r.billed - r.budget).max(0) as f64 / 1e6;
+    vec![
+        ("utilization_billed_change", util(run) - util(base)),
+        ("overshoot_billed_change_usd", over(run) - over(base)),
+        ("fairness_shortfall_change_usd", (run.fairness_shortfall - base.fairness_shortfall) as f64 / 1e6),
+        ("admitted_change", run.admitted as f64 - base.admitted as f64),
     ]
 }
 
@@ -1189,6 +1381,47 @@ enum Event {
     ReturnAtRoot { sub: usize, amount: Money },
     /// Spec 03: a replacement incarnation of the sub-agent starts.
     Replace { sub: usize },
+    /// Spec 05: an uncertain call that ran ends on the provider's side and is billed.
+    ProviderEnd { id: u64 },
+    /// Spec 05: the worker of an uncertain call sees its timeout.
+    UnknownTimeout { worker: usize, id: u64 },
+    /// Spec 05: the timeout reaches the deciding ledger, which applies the policy.
+    LedgerUnknown { id: u64 },
+    /// Spec 05: the provider's usage record of a call reaches the deciding ledger.
+    Record { id: u64 },
+    /// Spec 05, Reconcile: the deadline of a held call.
+    Deadline { id: u64 },
+}
+
+/// Spec 05: where an uncertain call stands at its deciding ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnkState {
+    /// Before the ledger has seen the timeout (the hold is still the call's reservation).
+    Pending,
+    /// Reconcile: held after the timeout, waiting for the record or the deadline.
+    Held,
+    /// Released, waiting for a record to charge late.
+    Released,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Unk {
+    ledger: usize,
+    sub: usize,
+    slot: usize,
+    held: Money,
+    /// The bill: the request's cost if the call ran, else 0.
+    actual: Money,
+    /// The request's cost, which the slack metric counted at admission.
+    req_actual: Money,
+    ran: bool,
+    missing: bool,
+    state: UnkState,
+    admitted: Micros,
+    timeout: Micros,
+    record: Option<Micros>,
+    charged: Money,
 }
 
 /// Heap entry; `seq` breaks ties so runs are deterministic.
@@ -1281,6 +1514,9 @@ struct Sim<'a> {
     /// Spec 04 R2.3: histogram of settled output lengths, and how many settled.
     adapt_hist: [u64; ADAPTIVE_BINS],
     adapt_n: u64,
+    /// Spec 05: uncertain calls by reservation id, and the money held for them after timeout.
+    unknown: BTreeMap<u64, Unk>,
+    unknown_held: Money,
     /// Next timeline sample time.
     next_sample: Micros,
     /// Per sub-agent: start of the current starvation period (R5.11).
@@ -1376,6 +1612,8 @@ impl<'a> Sim<'a> {
             open_short_total: 0,
             adapt_hist: [0; ADAPTIVE_BINS],
             adapt_n: 0,
+            unknown: BTreeMap::new(),
+            unknown_held: 0,
             next_sample: 0,
             starving_since: vec![None; sc.sub_agents],
             false_starving_since: vec![None; sc.sub_agents],
@@ -1478,6 +1716,18 @@ impl<'a> Sim<'a> {
                 ledger_shortfall: 0,
                 overdrawn_ledgers: 0,
                 overdrawn: 0,
+                billed: 0,
+                uncertain: 0,
+                uncertain_ran: 0,
+                retries_unknown: 0,
+                duplicate_cost: 0,
+                missing_records: 0,
+                late_charges: 0,
+                overcharge: 0,
+                undercharge: 0,
+                unknown_held_peak: 0,
+                unknown_held_integral: 0.0,
+                resolution_time: 0,
                 heartbeats: 0,
                 revocation_messages: 0,
                 return_messages: 0,
@@ -1554,14 +1804,24 @@ impl<'a> Sim<'a> {
             self.stranded_now = self.stranded();
             self.out.stranded_peak = self.out.stranded_peak.max(self.stranded_now);
         }
+        if self.sc.unknown_permille > 0 {
+            let until = self.queue.peek().map_or(self.now, |n| n.at);
+            self.out.unknown_held_integral += self.unknown_held as f64 * until.saturating_sub(self.now) as f64 / 1e6;
+        }
         if self.is_hard() {
             // Spec 04 R4: study 01's checks only where every hold covers its bill.
-            if self.sc.estimate_safe() {
+            // Spec 05 R4.2: and only where the provider's bill is bounded too.
+            if self.sc.estimate_safe() && self.sc.outcome_safe() {
                 self.check_safety();
+                assert!(
+                    self.out.billed <= self.budget,
+                    "spec 05 R4.2 violated: billed {} > B {} at t = {} µs ({:?}, {}, seed {})",
+                    self.out.billed, self.budget, self.now, self.strategy, self.sc.name, self.out.seed
+                );
             }
             // Spec 02 R4.1: with partitions, money moves through outboxes, orphaned reservations
             // and un-acknowledged grants; check that none is lost or created at every step.
-            if !self.sc.partitions.is_empty() || self.track || !self.sc.estimate_safe() {
+            if !self.sc.partitions.is_empty() || self.track || !self.sc.estimate_safe() || self.sc.unknown_permille > 0 {
                 self.check_conservation();
             }
         }
@@ -1609,6 +1869,7 @@ impl<'a> Sim<'a> {
         self.out.exhaustion = self.out.exhaustion.min(self.end);
         self.out.held_at_end = self.ledgers.iter().map(|l| l.reserved).sum();
         self.finish_estimate();
+        self.finish_outcome();
         self.out.outbox_left = self.outbox.iter().map(|o| o.len() as u64).sum();
         self.out.in_flight_at_end = self.in_flight;
         let heal = self.sc.window.as_ref().and_then(|w| w.end);
@@ -1855,6 +2116,101 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// Spec 05 R2.1: a draw in 0..1000 from (seed, reservation id, salt), independent of every
+    /// worker's random stream.
+    fn draw(&self, id: u64, salt: u64) -> u64 {
+        mix(mix(self.out.seed ^ salt.wrapping_mul(GOLDEN)) ^ id) % 1_000
+    }
+
+    /// Spec 05 R2: an admitted call becomes uncertain: the provider bills it at its end if it
+    /// ran, and the worker sees a timeout instead of its reply.
+    fn start_unknown(&mut self, worker: usize, ledger: usize, sub: usize, req: Request, back: Micros) {
+        let id = self.workers[worker].reservation;
+        let ran = self.draw(id, 2) < self.sc.ran_pct * 10;
+        let missing = ran && self.draw(id, 3) < self.sc.missing_pct * 10;
+        let u = Unk {
+            ledger,
+            sub,
+            slot: self.workers[worker].slot,
+            held: req.held,
+            actual: if ran { req.actual } else { 0 },
+            req_actual: req.actual,
+            ran,
+            missing,
+            state: UnkState::Pending,
+            admitted: self.now,
+            timeout: 0,
+            record: None,
+            charged: 0,
+        };
+        self.unknown.insert(id, u);
+        self.out.uncertain += 1;
+        if ran {
+            self.out.uncertain_ran += 1;
+            self.schedule(back + req.duration, Event::ProviderEnd { id });
+        }
+        self.schedule(back + self.sc.call_timeout_ms * MS, Event::UnknownTimeout { worker, id });
+    }
+
+    /// Spec 05: resolves an uncertain call by charging `charged` (0: a release) and freeing the
+    /// rest of its hold.
+    fn resolve(&mut self, id: u64, mut u: Unk, charged: Money, how: &'static str) {
+        self.apply_settlement(u.ledger, u.sub, u.held, charged);
+        // apply_settlement removed held − charged from the open slack; admission added
+        // held − req_actual.
+        self.open_slack += u.req_actual - charged;
+        u.charged = charged;
+        self.finish_unknown(id, u, how);
+    }
+
+    /// Spec 05: frees the hold of an uncertain call without charging; a record that may still
+    /// come is charged late.
+    fn release_unknown(&mut self, id: u64, mut u: Unk) {
+        self.apply_settlement(u.ledger, u.sub, u.held, 0);
+        self.open_slack += u.req_actual;
+        let awaits = self.sc.outcome != OutcomePolicy::Release && u.ran && !u.missing && u.record.is_none();
+        if awaits {
+            u.state = UnkState::Released;
+            self.unknown.insert(id, u);
+        } else {
+            self.finish_unknown(id, u, "released");
+        }
+    }
+
+    fn finish_unknown(&mut self, id: u64, mut u: Unk, how: &'static str) {
+        u.state = UnkState::Done;
+        self.out.resolution_time += self.now.saturating_sub(u.timeout);
+        let billed = u.actual;
+        self.out.overcharge += (u.charged - billed).max(0);
+        self.out.undercharge += (billed - u.charged).max(0);
+        self.unknown.insert(id, u);
+        if let Some(t) = &mut self.trace {
+            t.unknown.push(TraceUnknown {
+                worker: u.slot,
+                admitted: u.admitted,
+                timeout: u.timeout,
+                ran: u.ran,
+                record: u.record,
+                resolved: self.now,
+                how,
+                held: u.held,
+                actual: u.actual,
+                charged: u.charged,
+            });
+        }
+    }
+
+    /// Spec 05 R4.3: every uncertain call resolved. A released call whose record never comes
+    /// (missing) was resolved at its release; one still awaiting its record would be a bug.
+    fn finish_outcome(&mut self) {
+        if self.sc.unknown_permille == 0 {
+            return;
+        }
+        let open = self.unknown.values().filter(|u| u.state != UnkState::Done).count();
+        assert_eq!(open, 0, "spec 05 R4.3 violated: {open} uncertain calls unresolved ({:?}, {}, seed {})", self.strategy, self.sc.name, self.out.seed);
+        assert_eq!(self.unknown_held, 0, "spec 05: money still held for uncertain calls");
+    }
+
     /// Spec 04 R2.3: the adaptive policy's output estimate: the upper edge of the histogram bin
     /// where the settled outputs first reach the quantile. None before warm-up or for other policies.
     fn learned_output(&self) -> Option<u64> {
@@ -1897,7 +2253,7 @@ impl<'a> Sim<'a> {
             if l.avail < 0 {
                 self.out.overdrawn_ledgers += 1;
                 self.out.overdrawn -= l.avail;
-                if self.is_hard() {
+                if self.is_hard() && self.sc.unknown_permille == 0 {
                     assert!(
                         -l.avail <= self.peak_short[i],
                         "spec 04 R4.3 violated: ledger {i} ends at {} below its peak shortfall {} ({:?}, {}, seed {})",
@@ -1906,7 +2262,7 @@ impl<'a> Sim<'a> {
                 }
             }
         }
-        if self.is_hard() {
+        if self.is_hard() && self.sc.unknown_permille == 0 {
             let overshoot = (self.out.spent - self.budget).max(0);
             assert!(overshoot <= self.out.ledger_shortfall, "spec 04 R4.3 violated: overshoot {overshoot} > Σ ledger shortfall peaks {} ({:?}, seed {})", self.out.ledger_shortfall, self.strategy, self.out.seed);
         }
@@ -2032,7 +2388,12 @@ impl<'a> Sim<'a> {
                         *longest = (*longest).max(now - since);
                     }
                     self.end_false_starvation(sub, now);
-                    self.schedule(back + req.duration, Event::CallEnd { worker });
+                    let id = self.workers[worker].reservation;
+                    if self.sc.unknown_permille > 0 && self.draw(id, 1) < self.sc.unknown_permille {
+                        self.start_unknown(worker, ledger, sub, req, back);
+                    } else {
+                        self.schedule(back + req.duration, Event::CallEnd { worker });
+                    }
                 } else {
                     self.out.denials += 1;
                     if self.strategy == Strategy::Central {
@@ -2068,6 +2429,7 @@ impl<'a> Sim<'a> {
             Event::CallEnd { worker } => {
                 let w = &mut self.workers[worker];
                 let (sub, done) = (w.sub, w.req);
+                self.out.billed += done.actual;
                 w.req = next_request(self.sc, sub + 1, &mut w.rng);
                 let bin = (done.output_tokens as usize * ADAPTIVE_BINS / (self.sc.max_tokens as usize + 1)).min(ADAPTIVE_BINS - 1);
                 self.adapt_hist[bin] += 1;
@@ -2349,6 +2711,93 @@ impl<'a> Sim<'a> {
                 self.note_reclaim("returned", sub, amount);
                 if self.returning[sub] == 0 {
                     self.reclaimed(sub);
+                }
+            }
+            Event::ProviderEnd { id } => {
+                let u = self.unknown[&id];
+                self.out.billed += u.actual;
+                if u.missing {
+                    self.out.missing_records += 1;
+                } else {
+                    self.schedule(self.sc.record_ms * MS, Event::Record { id });
+                }
+            }
+            Event::UnknownTimeout { worker, id } => {
+                if let Some(t) = &mut self.trace
+                    && let Some(i) = self.workers[worker].open_call.take()
+                {
+                    t.calls[i].settled = self.now;
+                }
+                let u = self.unknown[&id];
+                let w = &mut self.workers[worker];
+                if self.sc.retry_unknown {
+                    // The same request again, as a new attempt (spec 05 R2.4).
+                    self.out.retries_unknown += 1;
+                    if u.ran {
+                        self.out.duplicate_cost += u.actual;
+                    }
+                    self.schedule(self.sc.retry_ms * MS, Event::Issue { worker });
+                } else {
+                    let sub = w.sub;
+                    w.req = next_request(self.sc, sub + 1, &mut w.rng);
+                    w.attempted = false;
+                    w.false_denied = false;
+                    w.early_false_denied = false;
+                    w.unavailable_seen = false;
+                    let think = w.req.think;
+                    self.schedule(think, Event::Issue { worker });
+                }
+                let one_way = self.one_way();
+                self.schedule(one_way, Event::LedgerUnknown { id });
+            }
+            Event::LedgerUnknown { id } => {
+                let mut u = self.unknown[&id];
+                u.timeout = self.now;
+                let recorded = u.record.is_some();
+                match self.sc.outcome {
+                    OutcomePolicy::Release => self.resolve(id, u, 0, "released"),
+                    OutcomePolicy::WorstCase => self.resolve(id, u, u.held, "charged w"),
+                    OutcomePolicy::Reconcile | OutcomePolicy::ReleaseCorrect if recorded => self.resolve(id, u, u.actual, "settled"),
+                    OutcomePolicy::Reconcile => {
+                        u.state = UnkState::Held;
+                        self.unknown.insert(id, u);
+                        self.unknown_held += u.held;
+                        self.out.unknown_held_peak = self.out.unknown_held_peak.max(self.unknown_held);
+                        self.schedule(self.sc.deadline_ms * MS, Event::Deadline { id });
+                    }
+                    OutcomePolicy::ReleaseCorrect => self.release_unknown(id, u),
+                }
+            }
+            Event::Record { id } => {
+                let mut u = self.unknown[&id];
+                u.record = Some(self.now);
+                match u.state {
+                    UnkState::Pending => {
+                        self.unknown.insert(id, u);
+                    }
+                    UnkState::Held => {
+                        self.unknown_held -= u.held;
+                        self.resolve(id, u, u.actual, "settled");
+                    }
+                    UnkState::Released => {
+                        // A late charge: the hold was freed, so the bill comes out of avail.
+                        let l = &mut self.ledgers[u.ledger];
+                        l.avail -= u.actual;
+                        l.spent += u.actual;
+                        self.out.spent += u.actual;
+                        self.out.spent_per_sub[u.sub] += u.actual;
+                        self.out.late_charges += 1;
+                        u.charged = u.actual;
+                        self.finish_unknown(id, u, "charged late");
+                    }
+                    UnkState::Done => {}
+                }
+            }
+            Event::Deadline { id } => {
+                let u = self.unknown[&id];
+                if u.state == UnkState::Held {
+                    self.unknown_held -= u.held;
+                    self.release_unknown(id, u);
                 }
             }
             Event::Replace { sub } => self.replace(sub),
@@ -3690,6 +4139,74 @@ mod tests {
                     if c.sc.estimate_safe() && s != Strategy::Optimistic {
                         assert_eq!((out.overshoot, out.overdrawn_ledgers), (0, 0), "{} {s:?} seed {seed}", c.label);
                     }
+                }
+            }
+        }
+    }
+
+    /// Spec 05 R2.1: the uncertainty draws depend only on the seed and the reservation id.
+    #[test]
+    fn spec05_draws_are_per_call() {
+        let sc = Scenario::skewed();
+        let a = Sim::new(&sc, Strategy::Central, 7, 1_000);
+        let b = Sim::new(&sc, Strategy::Hierarchical, 7, 1_000);
+        assert_eq!((0..200).map(|i| a.draw(i, 1)).collect::<Vec<_>>(), (0..200).map(|i| b.draw(i, 1)).collect::<Vec<_>>());
+        let share = (0..10_000).filter(|i| a.draw(*i, 1) < 50).count();
+        assert!((400..600).contains(&share), "about 5% uncertain, got {share} of 10000");
+    }
+
+    /// Spec 05 R3: each policy on one hand-built uncertain call that ran (bill 30 of a hold of
+    /// 100), with and without its record.
+    #[test]
+    fn spec05_policies() {
+        use OutcomePolicy::*;
+        let run = |policy: OutcomePolicy, record_first: bool, deliver: bool| {
+            let mut sc = Scenario::skewed();
+            sc.outcome = policy;
+            sc.unknown_permille = 1_000;
+            let mut sim = Sim::new(&sc, Strategy::Central, 1, 1_000);
+            sim.ledgers[ROOT] = Ledger { avail: 900, reserved: 100, spent: 0 };
+            let u = Unk { ledger: ROOT, sub: 0, slot: 0, held: 100, actual: 30, req_actual: 30, ran: true, missing: false, state: UnkState::Pending, admitted: 0, timeout: 0, record: None, charged: 0 };
+            sim.unknown.insert(9, u);
+            sim.out.billed = 30;
+            if record_first {
+                sim.handle(Event::Record { id: 9 });
+            }
+            sim.handle(Event::LedgerUnknown { id: 9 });
+            if deliver && !record_first {
+                sim.handle(Event::Record { id: 9 });
+                sim.handle(Event::Record { id: 9 });
+            }
+            sim.handle(Event::Deadline { id: 9 });
+            sim.check_conservation();
+            (sim.ledgers[ROOT], sim.unknown[&9].state, sim.out.overcharge, sim.out.undercharge)
+        };
+        let l = |avail, reserved, spent| Ledger { avail, reserved, spent };
+        assert_eq!(run(Release, false, true), (l(1_000, 0, 0), UnkState::Done, 0, 30));
+        assert_eq!(run(WorstCase, false, true), (l(900, 0, 100), UnkState::Done, 70, 0));
+        assert_eq!(run(Reconcile, false, true), (l(970, 0, 30), UnkState::Done, 0, 0), "record twice: settled once");
+        assert_eq!(run(Reconcile, true, false), (l(970, 0, 30), UnkState::Done, 0, 0), "record before the timeout");
+        assert_eq!(run(ReleaseCorrect, false, true), (l(970, 0, 30), UnkState::Done, 0, 0), "late charge once");
+        // Reconcile without a record: the deadline releases; the call stays open for a late record.
+        assert_eq!(run(Reconcile, false, false).1, UnkState::Released);
+    }
+
+    /// Spec 05 R6.3: every case, 10 seeds: safe configurations never let the bill exceed B
+    /// (asserted in every event); every uncertain call is resolved (asserted at the end); the
+    /// paired run with known outcomes has billed = charged.
+    #[test]
+    fn spec05_property_every_case() {
+        for c in outcome_protocol() {
+            for seed in 1..=10 {
+                let r = reference(&c.sc.with_known_outcomes(), seed);
+                for s in Strategy::COMPARED {
+                    let out = simulate(&c.sc, s, seed, &r);
+                    assert!(out.uncertain > 0 || c.sc.unknown_permille < 50, "{} {s:?} seed {seed}: no uncertain call", c.label);
+                    if c.sc.outcome_safe() && s != Strategy::Optimistic {
+                        assert!(out.billed <= out.budget, "{} {s:?} seed {seed}", c.label);
+                    }
+                    let base = simulate(&c.sc.with_known_outcomes(), s, seed, &r);
+                    assert_eq!(base.billed, base.spent, "{} {s:?}", c.label);
                 }
             }
         }

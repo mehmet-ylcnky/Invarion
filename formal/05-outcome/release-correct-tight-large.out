@@ -1,0 +1,117 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 112 and seed 7226232051461277429 with 14 workers on 14 cores with 3641MB heap and 64MB offheap memory [pid: 36086] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/05-outcome/MCUncertainOutcome.tla
+Parsing file /home/a524573/multi-agent-iam/formal/05-outcome/UncertainOutcome.tla
+Parsing file /tmp/tlc-5757742670306846757/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-5757742670306846757/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-5757742670306846757/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-5757742670306846757/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-5757742670306846757/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-5757742670306846757/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-5757742670306846757/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module UncertainOutcome
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCUncertainOutcome
+Linting of module UncertainOutcome
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCUncertainOutcome
+Starting... (2026-12-25 17:31:15)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 17:31:16.
+Error: Invariant OvershootAtMost is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ spent = 0
+/\ net = {}
+/\ ncalls = 0
+/\ calls = {}
+/\ avail = 2
+/\ billed = 0
+
+State 2: <Admit(2) line 50, col 5 to line 56, col 39 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {}
+/\ ncalls = 1
+/\ calls = {[w |-> 2, st |-> "run", b |-> 0, id |-> 0]}
+/\ avail = 0
+/\ billed = 0
+
+State 3: <Next line 107, col 8 to line 107, col 83 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 2, id |-> 0]}
+/\ ncalls = 1
+/\ calls = {[w |-> 2, st |-> "rel", b |-> 2, id |-> 0]}
+/\ avail = 2
+/\ billed = 2
+
+State 4: <Admit(2) line 50, col 5 to line 56, col 39 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 2, id |-> 0]}
+/\ ncalls = 2
+/\ calls = { [w |-> 2, st |-> "run", b |-> 0, id |-> 1],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 0] }
+/\ avail = 0
+/\ billed = 2
+
+State 5: <Next line 107, col 8 to line 107, col 83 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 2, id |-> 0], [b |-> 2, id |-> 1]}
+/\ ncalls = 2
+/\ calls = { [w |-> 2, st |-> "rel", b |-> 2, id |-> 0],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 1] }
+/\ avail = 2
+/\ billed = 4
+
+State 6: <Admit(2) line 50, col 5 to line 56, col 39 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 2, id |-> 0], [b |-> 2, id |-> 1]}
+/\ ncalls = 3
+/\ calls = { [w |-> 2, st |-> "run", b |-> 0, id |-> 2],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 0],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 1] }
+/\ avail = 0
+/\ billed = 4
+
+State 7: <Next line 107, col 8 to line 107, col 83 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 2, id |-> 0], [b |-> 2, id |-> 1], [b |-> 2, id |-> 2]}
+/\ ncalls = 3
+/\ calls = { [w |-> 2, st |-> "rel", b |-> 2, id |-> 0],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 1],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 2] }
+/\ avail = 2
+/\ billed = 6
+
+State 8: <Admit(2) line 50, col 5 to line 56, col 39 of module UncertainOutcome>
+/\ spent = 0
+/\ net = {[b |-> 2, id |-> 0], [b |-> 2, id |-> 1], [b |-> 2, id |-> 2]}
+/\ ncalls = 4
+/\ calls = { [w |-> 2, st |-> "run", b |-> 0, id |-> 3],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 0],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 1],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 2] }
+/\ avail = 0
+/\ billed = 6
+
+State 9: <Next line 106, col 8 to line 106, col 53 of module UncertainOutcome>
+/\ spent = 2
+/\ net = {[b |-> 2, id |-> 0], [b |-> 2, id |-> 1], [b |-> 2, id |-> 2]}
+/\ ncalls = 4
+/\ calls = { [w |-> 2, st |-> "done", b |-> 2, id |-> 3],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 0],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 1],
+  [w |-> 2, st |-> "rel", b |-> 2, id |-> 2] }
+/\ avail = 0
+/\ billed = 8
+
+15943 states generated, 9179 distinct states found, 4002 states left on queue.
+The depth of the complete state graph search is 11.
+Finished in 01s at (2026-12-25 17:31:16)
+Trace exploration spec path: ./MCUncertainOutcome_TTrace_1798216275.tla

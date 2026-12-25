@@ -1,0 +1,194 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 22 and seed 4102080459269130881 with 14 workers on 14 cores with 7282MB heap and 64MB offheap memory [pid: 36284] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/03-reclaim/MCReclaimBudget.tla
+Parsing file /home/a524573/multi-agent-iam/formal/03-reclaim/ReclaimBudget.tla
+Parsing file /tmp/tlc-8674045326323928323/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-8674045326323928323/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-8674045326323928323/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-8674045326323928323/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-8674045326323928323/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-8674045326323928323/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-8674045326323928323/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module ReclaimBudget
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCReclaimBudget
+Linting of module ReclaimBudget
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCReclaimBudget
+Starting... (2026-12-25 17:31:34)
+Implied-temporal checking--satisfiability problem has 2 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 17:31:34.
+Progress(22) at 2026-12-25 17:31:37: 74,969 states generated, 18,368 distinct states found, 0 states left on queue.
+Checking 2 branches of temporal properties for the complete state space with 36736 total distinct states at (2026-12-25 17:31:37)
+Error: Temporal property ReclaimLiveness was violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 2, a |-> 0]
+
+State 2: <Delegate("a",2) line 135, col 5 to line 140, col 101 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 0, a |-> 0]
+
+State 3: <Next line 195, col 27 to line 195, col 80 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 0, a |-> 1]
+
+State 4: <Revoke("c") line 176, col 5 to line 181, col 91 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 0, a |-> 1]
+
+State 5: <Crash("a",0) line 169, col 5 to line 171, col 109 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 0, a |-> 1]
+
+State 6: <Crash("c",0) line 169, col 5 to line 171, col 109 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 0, a |-> 1]
+
+State 7: <Revoke("a") line 176, col 5 to line 181, col 91 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 1]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 0, a |-> 0]
+
+State 8: <Next line 196, col 27 to line 196, col 84 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 1]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 1]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 1, a |-> 0]
+
+State 9: <Next line 195, col 27 to line 195, col 80 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 1]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 1]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 2]
+/\ avail = [c |-> 0, r |-> 1, a |-> 1]
+
+State 10: <Reserve("r",1,0) line 112, col 5 to line 120, col 90 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 1]
+/\ res = [c |-> {}, r |-> {[id |-> 0, w |-> 1, r |-> 1, ep |-> 0]}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 1, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 1]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 2]
+/\ avail = [c |-> 0, r |-> 0, a |-> 1]
+
+State 11: <Next line 193, col 25 to line 193, col 75 of module ReclaimBudget>
+/\ epoch = [c |-> 1, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 1]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 1, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 1]
+/\ given = [c |-> 0, a |-> 2]
+/\ live = [c |-> {}, r |-> {0}, a |-> {}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 2]
+/\ avail = [c |-> 0, r |-> 1, a |-> 1]
+
+State 12: Stuttering
+Finished checking temporal properties in 00s at 2026-12-25 17:31:37
+74969 states generated, 18368 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 22.
+Finished in 03s at (2026-12-25 17:31:37)
+Trace exploration spec path: ./MCReclaimBudget_TTrace_1798216294.tla

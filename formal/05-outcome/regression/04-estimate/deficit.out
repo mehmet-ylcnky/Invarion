@@ -1,0 +1,63 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 17 and seed -4292293076543599672 with 14 workers on 14 cores with 1820MB heap and 64MB offheap memory [pid: 36414] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/04-estimate/MCEstimateBudget.tla
+Parsing file /home/a524573/multi-agent-iam/formal/04-estimate/EstimateBudget.tla
+Parsing file /tmp/tlc-2045051842157690295/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-2045051842157690295/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-2045051842157690295/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-2045051842157690295/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-2045051842157690295/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-2045051842157690295/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-2045051842157690295/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module EstimateBudget
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCEstimateBudget
+Linting of module EstimateBudget
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCEstimateBudget
+Starting... (2026-12-25 17:31:38)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 17:31:38.
+Error: Invariant GlobalBudgetSafety is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ spent = 0
+/\ ncalls = 0
+/\ open = {}
+/\ avail = 3
+
+State 2: <Admit(2) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 0
+/\ ncalls = 1
+/\ open = {[w |-> 2, id |-> 0]}
+/\ avail = 2
+
+State 3: <Admit(2) line 44, col 5 to line 50, col 22 of module EstimateBudget>
+/\ spent = 0
+/\ ncalls = 2
+/\ open = {[w |-> 2, id |-> 0], [w |-> 2, id |-> 1]}
+/\ avail = 1
+
+State 4: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 2
+/\ ncalls = 2
+/\ open = {[w |-> 2, id |-> 1]}
+/\ avail = 0
+
+State 5: <Next line 61, col 8 to line 61, col 53 of module EstimateBudget>
+/\ spent = 4
+/\ ncalls = 2
+/\ open = {}
+/\ avail = -1
+
+987 states generated, 376 distinct states found, 207 states left on queue.
+The depth of the complete state graph search is 9.
+Finished in 00s at (2026-12-25 17:31:38)
+Trace exploration spec path: ./MCEstimateBudget_TTrace_1798216298.tla

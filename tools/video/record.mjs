@@ -159,6 +159,32 @@ const DECKS = {
     18: [right],
     19: [right],
   },
+  "05-uncertain-outcome": {
+    1: [noop],
+    2: [right],
+    3: [right],
+    4: [right, click("#pbSel button[data-v=lost]")],
+    5: [right, next, next, next, next],
+    6: [right, next, next],
+    // Every hard strategy under each of the four policies.
+    7: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"),
+      clicks('#rpCase button[data-v="worst case"]', "#rpStrat button[data-v=Central]"), strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"),
+      clicks('#rpCase button[data-v="reconcile"]', "#rpStrat button[data-v=Central]"), strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"),
+      clicks('#rpCase button[data-v="release then correct"]', "#rpStrat button[data-v=Central]"), strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical")],
+    8: [right, click("#poStrat button[data-v=StaticQuota]"), click("#poStrat button[data-v=Hierarchical]")],
+    9: [right],
+    10: [right],
+    11: [right],
+    12: [right],
+    13: [right, ...times(4, click("#tcNext")), click('#tcSel button[data-v="release-correct-tight"]'),
+      seq(click("#tcNext"), click("#tcNext")), seq(click("#tcNext"), click("#tcNext")), seq(click("#tcNext"), click("#tcNext"))],
+    14: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=small]"), click("#emSel button[data-v=strands]")],
+    15: [right],
+    16: [right, next, next, next, next],
+    17: [right],
+    18: [right],
+    19: [right],
+  },
 };
 const deck = path.basename(path.dirname(path.resolve(html)));
 const ACTIONS = DECKS[deck];

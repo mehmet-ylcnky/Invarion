@@ -1,0 +1,40 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 42 and seed 8288921147901041763 with 14 workers on 14 cores with 7282MB heap and 64MB offheap memory [pid: 35366] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/02-partition/SettlementOutbox.tla
+Parsing file /tmp/tlc-10693722023537969955/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-10693722023537969955/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-10693722023537969955/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-10693722023537969955/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-10693722023537969955/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-10693722023537969955/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-10693722023537969955/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module SettlementOutbox
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module SettlementOutbox
+Starting... (2026-12-25 17:30:35)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 17:30:36.
+Checking temporal properties for the current state space with 25373 total distinct states at (2026-12-25 17:30:39)
+Finished checking temporal properties in 00s at 2026-12-25 17:30:39
+Progress(16) at 2026-12-25 17:30:39: 102,029 states generated (102,029 s/min), 32,123 distinct states found (32,123 ds/min), 6,749 states left on queue.
+Progress(21) at 2026-12-25 17:30:40: 192,250 states generated, 50,576 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 50576 total distinct states at (2026-12-25 17:30:40)
+Finished checking temporal properties in 00s at 2026-12-25 17:30:40
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 3.9E-10
+  based on the actual fingerprints:  val = 2.2E-9
+192250 states generated, 50576 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 21.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 6 and the 95th percentile is 3).
+Finished in 05s at (2026-12-25 17:30:40)

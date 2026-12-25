@@ -66,6 +66,13 @@ fn run_all(cases: &[PartitionCase], seeds: u64) -> Vec<Vec<Vec<Run>>> {
     })
 }
 
+#[cfg(test)]
+/// `results.csv` of the full protocol; for spec 05's guard that spec 04's results never change.
+pub fn results_csv(seeds: u64) -> String {
+    let cases = estimate_protocol();
+    csv(&cases, &run_all(&cases, seeds))
+}
+
 pub fn main(out: &Path, seeds: u64) -> ExitCode {
     let started = Instant::now();
     let cases = estimate_protocol();

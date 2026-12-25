@@ -1,0 +1,117 @@
+TLC2 Version 2026.12.16.022133 (rev: 7c00e6c)
+Running breadth-first search Model-Checking with fp 64 and seed 1035025705293556118 with 14 workers on 14 cores with 1820MB heap and 64MB offheap memory [pid: 35803] (Linux 6.18.58.1-microsoft-standard-WSL2 amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /home/a524573/multi-agent-iam/formal/03-reclaim/MCReclaimBudget.tla
+Parsing file /home/a524573/multi-agent-iam/formal/03-reclaim/ReclaimBudget.tla
+Parsing file /tmp/tlc-4707369490068085081/_TLCTrace.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-4707369490068085081/Integers.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Parsing file /tmp/tlc-4707369490068085081/FiniteSets.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-4707369490068085081/Naturals.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-4707369490068085081/Sequences.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-4707369490068085081/TLC.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-4707369490068085081/TLCExt.tla (jar:file:/home/a524573/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module ReclaimBudget
+Semantic processing of module TLC
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module MCReclaimBudget
+Linting of module ReclaimBudget
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module MCReclaimBudget
+Starting... (2026-12-25 17:31:03)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-25 17:31:04.
+Error: Invariant NoStaleAdmit is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 0]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 2, a |-> 0]
+
+State 2: <Delegate("a",1) line 135, col 5 to line 140, col 101 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 1]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 1, a |-> 0]
+
+State 3: <Revoke("a") line 176, col 5 to line 181, col 91 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 1]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0}]
+/\ started = [c |-> 0, r |-> 0, a |-> 0]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 1, a |-> 0]
+
+State 4: <Restart("a") line 185, col 5 to line 189, col 100 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 1]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0, 1}]
+/\ started = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenGiven = [c |-> 0, a |-> 0]
+/\ avail = [c |-> 0, r |-> 1, a |-> 0]
+
+State 5: <Next line 195, col 27 to line 195, col 80 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 0]
+/\ stale = FALSE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 1]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0, 1}]
+/\ started = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 1, a |-> 1]
+
+State 6: <Reserve("a",1,0) line 112, col 5 to line 120, col 90 of module ReclaimBudget>
+/\ epoch = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenReturned = [c |-> 0, a |-> 0]
+/\ res = [c |-> {}, r |-> {}, a |-> {[id |-> 0, w |-> 1, r |-> 1, ep |-> 0]}]
+/\ nres = [c |-> 0, r |-> 0, a |-> 1]
+/\ stale = TRUE
+/\ spent = [c |-> 0, r |-> 0, a |-> 0]
+/\ returned = [c |-> 0, a |-> 0]
+/\ given = [c |-> 0, a |-> 1]
+/\ live = [c |-> {0}, r |-> {0}, a |-> {0, 1}]
+/\ started = [c |-> 0, r |-> 0, a |-> 1]
+/\ seenGiven = [c |-> 0, a |-> 1]
+/\ avail = [c |-> 0, r |-> 1, a |-> 0]
+
+4854 states generated, 1910 distinct states found, 1098 states left on queue.
+The depth of the complete state graph search is 9.
+Finished in 01s at (2026-12-25 17:31:04)
+Trace exploration spec path: ./MCReclaimBudget_TTrace_1798216263.tla

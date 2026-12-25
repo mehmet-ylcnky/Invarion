@@ -37,6 +37,23 @@ pub struct PluginStats {
     pub spent: Money,
     /// Spec 04: the largest single settled cost.
     pub max_settled: Money,
+    /// Spec 05: calls that failed without usage, and what the plugin charged for them.
+    pub unknown: u64,
+    pub unknown_charged: Money,
+}
+
+/// Spec 05 R8.4: what the plugin does when a call fails without reporting usage, so it cannot
+/// tell whether the provider ran (and billed) it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unknown {
+    /// Charge the worst case (study 01's rule, the default).
+    Worst,
+    /// Free the hold and charge nothing.
+    Release,
+    /// Keep the hold; a reconciler settles it from the provider's record (`take_unknown`).
+    Reconcile,
+    /// Free the hold; a reconciler charges the provider's record later (`take_unknown`).
+    ReleaseCorrect,
 }
 
 /// Spec 04 R8.4: what the plugin holds before a model call.
@@ -60,6 +77,10 @@ struct Inner {
     ledgers: Ledgers,
     pk: String,
     hold: Hold,
+    on_unknown: Unknown,
+    /// Spec 05: holds of failed calls left for the reconciler, in call order (Reconcile and
+    /// ReleaseCorrect).
+    unresolved: Mutex<Vec<Money>>,
     pending: Mutex<Option<Pending>>,
     stats: Mutex<PluginStats>,
 }
@@ -84,13 +105,26 @@ impl BudgetPlugin {
 
     /// Spec 04: a plugin that holds `hold` before each call.
     pub fn with_hold(ledgers: Ledgers, ledger: impl Into<String>, hold: Hold) -> Self {
+        Self::with_policies(ledgers, ledger, hold, Unknown::Worst)
+    }
+
+    /// Spec 05: a plugin with a hold policy and an unknown-outcome policy.
+    pub fn with_policies(ledgers: Ledgers, ledger: impl Into<String>, hold: Hold, on_unknown: Unknown) -> Self {
         Self(Arc::new(Inner {
             ledgers,
             pk: ledger.into(),
             hold,
+            on_unknown,
+            unresolved: Mutex::default(),
             pending: Mutex::new(None),
             stats: Mutex::default(),
         }))
+    }
+
+    /// Spec 05: the holds of failed calls not yet resolved, in call order, for the reconciler
+    /// (Reconcile: still reserved; ReleaseCorrect: already released).
+    pub fn take_unknown(&self) -> Vec<Money> {
+        std::mem::take(&mut *self.0.unresolved.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Registers the before and after hooks on `agent`.
@@ -170,7 +204,20 @@ impl<'a> Hook<AfterModelCallEvent<'a>> for After {
                 (cost(u.input_tokens, u.output_tokens), if partial { Settled::Partial } else { Settled::Usage })
             }
             Some(_) => (p.w, Settled::Violation),
-            None => (p.w, Settled::WorstCase),
+            None if inner.on_unknown == Unknown::Worst => (p.w, Settled::WorstCase),
+            None => {
+                // Spec 05: no usage, and the provider may have billed the call.
+                match inner.on_unknown {
+                    Unknown::Reconcile => {}
+                    _ if p.h == p.w => inner.ledgers.release(&inner.pk, p.w).await?,
+                    _ => inner.ledgers.settle_over(&inner.pk, p.h, 0).await?,
+                }
+                if matches!(inner.on_unknown, Unknown::Reconcile | Unknown::ReleaseCorrect) {
+                    inner.unresolved.lock().unwrap_or_else(PoisonError::into_inner).push(p.w);
+                }
+                inner.stats().unknown += 1;
+                return Ok(());
+            }
         };
         if p.h == p.w {
             inner.ledgers.settle(&inner.pk, p.w, a).await?;
@@ -180,6 +227,10 @@ impl<'a> Hook<AfterModelCallEvent<'a>> for After {
         let mut st = inner.stats();
         st.spent += a;
         st.max_settled = st.max_settled.max(a);
+        if matches!(how, Settled::WorstCase) {
+            st.unknown += 1;
+            st.unknown_charged += a;
+        }
         match how {
             Settled::Usage => st.settled_usage += 1,
             Settled::Partial => st.settled_partial += 1,
