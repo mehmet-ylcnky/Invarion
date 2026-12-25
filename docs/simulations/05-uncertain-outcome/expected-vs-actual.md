@@ -18,7 +18,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds. Values are mean
 | E10 | Retries | **Confirmed** |
 | E11 | Timeout | **Partly refuted** |
 | E12 | TLC | **Confirmed, with a correction** |
-| E13 | Emulator | see `emulator-notes.md` |
+| E13 | Emulator | **Confirmed** |
 
 ## Evidence
 
@@ -36,7 +36,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds. Values are mean
 | E10 | **Confirmed** | With retries, uncertain calls that ran and were retried cost $0.26–0.27 per run under every policy (Central), the work paid twice. Without retries, Release's overshoot is unchanged ($0.251). |
 | E11 | **Partly refuted** | 180 s timeout: Release-then-correct never overshoots, as expected (every record arrives before the timeout). But Reconcile holds **less** after the timeout (peak $0.17 against $0.23), not more: the records of the calls that ran arrive before the timeout, so only the calls that never ran are held after it. The longer wait is spent before the timeout, inside the call's own reservation, and costs 0.4 points of billed utilization. 35 s: Release-then-correct over in 12 of 30 runs, by $0.013 (wider window, as expected). |
 | E12 | **Confirmed, with a correction** | `formal/05-outcome/README.md`. Worst case and Reconcile keep `BillSafety`; Release, Release-then-correct, Reconcile with a lost record and Reconcile with an early deadline violate it; `Resolved` holds. The design expected Release-then-correct's overshoot to be bounded by `MaxOpen · MaxW`; it is bounded by the calls whose records are outstanding (`B + 4` with 3 calls, `B + 6` with 4, the same with 1 or 2 in flight): released money is reused while the records are on their way. |
-| E13 | see Phase D | |
+| E13 | **Confirmed** | `emulator-notes.md`. Central and Hierarchical at 3 × 3 and 10 × 5: Worst case and Reconcile kept the provider's bill within B in every run; Release exceeded it in every run, by 13.8–27.9% of B, while its ledger stayed within B. Every record was applied once although delivered twice, conservation held and nothing was left reserved. Release then correct also kept the bound, because its records arrive one round later, before the budget runs out (as with the simulation's 60 s records). The Strands team gave the same picture: Release undercharged by 14%, Worst case overcharged, Reconcile and Release then correct charged exactly the bill. |
 
 ## Findings not covered by an expectation
 

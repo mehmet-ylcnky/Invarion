@@ -63,3 +63,11 @@ harness = false
 [[test]]
 name = "strands_estimate"
 harness = false
+
+[[test]]
+name = "outcome"
+harness = false
+
+[[test]]
+name = "strands_outcome"
+harness = false

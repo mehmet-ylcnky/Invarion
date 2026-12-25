@@ -115,7 +115,7 @@ pub fn tomb_key(id: &str) -> String {
 }
 
 fn is_ledger(pk: &str) -> bool {
-    !pk.starts_with("res#") && !pk.starts_with("tomb#")
+    !pk.starts_with("res#") && !pk.starts_with("tomb#") && !pk.starts_with("late#")
 }
 
 /// How often a write that lost a race against a concurrent transaction on the same item is tried
@@ -481,6 +481,28 @@ impl Ledgers {
             }
         }
         Err(format!("release {id} on {pk}: reservation kept reappearing"))
+    }
+
+    /// Spec 05 R8.2: charges `a` for released reservation `id` once its usage record arrives
+    /// (a late charge). In one transaction: write `late#<id>` on the condition that it does not
+    /// exist, and move `a` from avail to spent, so avail may go below zero. A record delivered
+    /// twice is charged once.
+    pub async fn charge_late(&self, pk: &str, id: &str, a: Money) -> Result<Settled, String> {
+        if a < 0 {
+            return Err(format!("ledger {pk}: late charge {a} must be ≥ 0"));
+        }
+        let mark = Put::builder()
+            .table_name(&self.table)
+            .item("pk", key(&format!("late#{id}")))
+            .condition_expression("attribute_not_exists(pk)")
+            .build()
+            .map_err(err)?;
+        let ledger = self.update(pk, "SET avail = avail - :a, spent = spent + :a", "attribute_exists(pk)", &[(":a", a)])?;
+        match self.transact(vec![TransactWriteItem::builder().put(mark).build(), ledger]).await? {
+            None => Ok(Settled::Applied),
+            Some(c) if failed(&c, 0) => Ok(Settled::AlreadyApplied),
+            Some(c) => Err(format!("late charge {id} on {pk} cancelled, reasons {c:?}")),
+        }
     }
 
     /// Spec 03: the current epoch of item `pk` (0 if it has none), strongly consistent.
