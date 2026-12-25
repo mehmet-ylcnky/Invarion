@@ -138,7 +138,7 @@ const DECKS = {
     2: [right],
     3: [right],
     4: [right, click("#pbSel button[data-v=q50]"), click("#pbSel button[data-v=none]")],
-    5: [right, next, next, next],
+    5: [right, next, next, next, next],
     6: [right, next, next],
     // Every strategy holding the worst case and holding nothing, then the 95th percentile and the 128k cap.
     7: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic"),
