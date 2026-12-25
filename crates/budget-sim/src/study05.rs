@@ -47,7 +47,8 @@ fn run_case(sc: &Scenario, seeds: u64) -> Vec<Vec<Run>> {
     let paired = sc.with_known_outcomes();
     let mut per_strategy: Vec<Vec<Run>> = Strategy::COMPARED.iter().map(|_| Vec::new()).collect();
     for seed in 1..=seeds {
-        let r = reference(sc, seed);
+        // B is set by demand with every outcome known, as in studies 01–04 (design 3.2).
+        let r = reference(&paired, seed);
         for (i, s) in Strategy::COMPARED.iter().enumerate() {
             let (run, base) = (simulate(sc, *s, seed, &r), simulate(&paired, *s, seed, &r));
             let mut row = run.metrics();
@@ -342,7 +343,7 @@ fn trace_json(cases: &[PartitionCase]) -> String {
     let mut out = format!("{{\"seed\":{TRACE_SEED},\"cases\":{{");
     for (ci, c) in cases.iter().filter(|c| is_traced(c)).enumerate() {
         let sc = &c.sc;
-        let r = reference(sc, TRACE_SEED);
+        let r = reference(&sc.with_known_outcomes(), TRACE_SEED);
         if ci > 0 {
             out.push(',');
         }

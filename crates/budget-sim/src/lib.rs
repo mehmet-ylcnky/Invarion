@@ -4198,7 +4198,7 @@ mod tests {
     fn spec05_property_every_case() {
         for c in outcome_protocol() {
             for seed in 1..=10 {
-                let r = reference(&c.sc, seed);
+                let r = reference(&c.sc.with_known_outcomes(), seed);
                 for s in Strategy::COMPARED {
                     let out = simulate(&c.sc, s, seed, &r);
                     assert!(out.uncertain > 0 || c.sc.unknown_permille < 50, "{} {s:?} seed {seed}: no uncertain call", c.label);
