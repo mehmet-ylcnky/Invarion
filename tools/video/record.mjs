@@ -133,6 +133,32 @@ const DECKS = {
     18: [right],
     19: [right],
   },
+  "04-reservation-estimation-error": {
+    1: [noop],
+    2: [right],
+    3: [right],
+    4: [right, click("#pbSel button[data-v=q50]"), click("#pbSel button[data-v=none]")],
+    5: [right, next, next, next],
+    6: [right, next, next],
+    // Every strategy holding the worst case and holding nothing, then the 95th percentile and the 128k cap.
+    7: [right, strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic"),
+      clicks('#rpCase button[data-v="none"]', "#rpStrat button[data-v=Central]"), strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical"), strat("rpStrat", "Optimistic"),
+      clicks('#rpCase button[data-v="q95"]', "#rpStrat button[data-v=Central]"),
+      clicks('#rpCase button[data-v="cap 128k / worst case"]', "#rpStrat button[data-v=Central]"), strat("rpStrat", "StaticQuota"), strat("rpStrat", "Hierarchical")],
+    8: [right, click("#poStrat button[data-v=StaticQuota]"), click("#poStrat button[data-v=Hierarchical]")],
+    9: [right],
+    10: [right],
+    11: [right, click("#caSel button[data-v='32']"), click("#caSel button[data-v='2']")],
+    12: [right],
+    13: [right, ...times(6, click("#tcNext")), click('#tcSel button[data-v="none-tight2"]'),
+      seq(click("#tcNext"), click("#tcNext"), click("#tcNext")), seq(click("#tcNext"), click("#tcNext")), seq(click("#tcNext"), click("#tcNext"), click("#tcNext"))],
+    14: [right, click("#emSel button[data-v=hier]"), click("#emSel button[data-v=small]"), click("#emSel button[data-v=strands]")],
+    15: [right],
+    16: [right, next, next, next],
+    17: [right],
+    18: [right],
+    19: [right],
+  },
 };
 const deck = path.basename(path.dirname(path.resolve(html)));
 const ACTIONS = DECKS[deck];
