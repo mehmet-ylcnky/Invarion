@@ -1891,7 +1891,9 @@ impl<'a> Sim<'a> {
     /// overshoots by at most the sum of those peaks (one ledger for Central).
     fn finish_estimate(&mut self) {
         self.out.ledger_shortfall = self.peak_short.iter().sum();
-        for (i, l) in self.ledgers.iter().enumerate() {
+        // Optimistic's ledgers hold no money of their own (study 01 R3.4): not counted.
+        let hard = self.is_hard();
+        for (i, l) in self.ledgers.iter().enumerate().filter(|_| hard) {
             if l.avail < 0 {
                 self.out.overdrawn_ledgers += 1;
                 self.out.overdrawn -= l.avail;
