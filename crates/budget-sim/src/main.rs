@@ -10,6 +10,7 @@
 
 mod study02;
 mod study03;
+mod study04;
 
 use budget_sim::{Micros, RunResult, Scenario, Strategy, Trace, mean_ci95, reference, simulate, simulate_traced};
 use std::fmt::Write as _;
@@ -58,7 +59,8 @@ fn parse_args() -> Result<Args, String> {
                     Some("1" | "01") => 1,
                     Some("2" | "02") => 2,
                     Some("3" | "03") => 3,
-                    v => return Err(format!("--study: expected 01, 02 or 03, got {v:?}")),
+                    Some("4" | "04") => 4,
+                    v => return Err(format!("--study: expected 01, 02, 03 or 04, got {v:?}")),
                 }
             }
             "--seeds" => {
@@ -70,7 +72,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--out" => out = Some(PathBuf::from(it.next().ok_or("--out needs a value")?)),
             "-h" | "--help" => {
-                return Err("usage: budget-sim [--study 01|02|03 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
+                return Err("usage: budget-sim [--study 01|02|03|04 (default 01)] [--seeds N (default 30)] [--out DIR]".into());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -78,7 +80,8 @@ fn parse_args() -> Result<Args, String> {
     let folder = match args.study {
         1 => "01-central-vs-local-baseline",
         2 => "02-network-partition",
-        _ => "03-subagent-crash-reclaim",
+        3 => "03-subagent-crash-reclaim",
+        _ => "04-reservation-estimation-error",
     };
     args.out = out.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/simulations").join(folder));
     Ok(args)
@@ -171,6 +174,9 @@ fn main() -> ExitCode {
     }
     if args.study == 3 {
         return study03::main(&args.out, args.seeds);
+    }
+    if args.study == 4 {
+        return study04::main(&args.out, args.seeds);
     }
     let started = Instant::now();
     let cases = cases();
@@ -642,6 +648,27 @@ mod tests {
         }
         let expected = fs::read_to_string(&path).expect("no spec02.fingerprint; see this test's comment");
         assert_eq!(fingerprint(&csv), expected, "spec 02's results changed");
+    }
+
+    /// Spec 04 R1.2: spec 03's output must not change either. Same scheme, over `--study 03`'s
+    /// results.csv (30 seeds); UPDATE_SPEC03_FINGERPRINT=1 writes spec03.fingerprint.
+    #[test]
+    #[ignore = "runs spec 03's full protocol; run in release with --ignored"]
+    fn spec03_results_are_unchanged() {
+        let csv = study03::results_csv(30);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let local = fs::read_to_string(dir.join("../../docs/simulations/03-subagent-crash-reclaim/results.csv")).ok();
+        if let Some(local) = &local {
+            assert!(*local == csv, "results differ from the local spec 03 results.csv");
+        }
+        let path = dir.join("spec03.fingerprint");
+        if std::env::var_os("UPDATE_SPEC03_FINGERPRINT").is_some() {
+            assert!(local.is_some(), "refusing to write the fingerprint without the local results.csv to check against");
+            fs::write(&path, fingerprint(&csv)).expect("cannot write the fingerprint");
+            return;
+        }
+        let expected = fs::read_to_string(&path).expect("no spec03.fingerprint; see this test's comment");
+        assert_eq!(fingerprint(&csv), expected, "spec 03's results changed");
     }
 
     #[test]

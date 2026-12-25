@@ -77,7 +77,37 @@ pub struct Scenario {
     pub detect_ms: u64,
     /// Spec 03: a revoked sub-agent is replaced this long after its money is back at the root.
     pub replace_ms: Option<u64>,
+    /// Spec 04 R2: the rule that sets the amount held at admission.
+    pub policy: Policy,
+    /// Spec 04 R3.1: the ledger's input estimate is ceil(input · pct / 100).
+    pub input_bound_pct: u64,
+    /// Spec 04 R3.2: the ledger computes holds at pct / 100 × the provider's prices.
+    pub ledger_price_pct: u64,
+    /// Spec 04 R3.3: the provider's prices become pct / 100 × the list prices for calls admitted
+    /// from this time on; the ledger is not told.
+    pub price_rise: Option<(Micros, u64)>,
+    /// Spec 04 R1.4: the max_tokens the ledger uses for w; None = `max_tokens`. The output
+    /// distribution does not depend on it.
+    pub output_cap: Option<u64>,
 }
+
+/// Spec 04 R2: how much a ledger holds when it admits a call. Quantiles in per mille.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    /// The ledger's estimate of the true worst case (studies 01–03).
+    WorstCase,
+    /// The q-quantile of the output distribution instead of the cap.
+    Quantile(u64),
+    /// The running q-quantile of the outputs settled so far; the cap during warm-up.
+    Adaptive(u64),
+    /// Nothing (Agensh); a ledger admits while its available balance is above zero.
+    None,
+}
+
+/// Spec 04 R2.3: settled calls before the adaptive policy trusts its histogram.
+pub const ADAPTIVE_WARMUP: u64 = 20;
+/// Spec 04 design 3.1: bins of the adaptive policy's output histogram.
+const ADAPTIVE_BINS: usize = 64;
 
 /// Spec 03 R2.1: the sub-agents of the given demand ranks crash at `at`: they and their
 /// workers stop for good; calls in flight never settle. Their ledgers keep their state.
@@ -181,6 +211,63 @@ pub fn crash_protocol() -> Vec<PartitionCase> {
     list
 }
 
+/// Spec 04's protocol (design 3.2). Each case's paired run is `sc.with_exact_estimate()`.
+pub fn estimate_protocol() -> Vec<PartitionCase> {
+    let with = |mut sc: Scenario, policy: Policy| {
+        sc.policy = policy;
+        sc
+    };
+    let label = |p: Policy| match p {
+        Policy::WorstCase => "worst case".to_string(),
+        Policy::Quantile(q) => format!("q{}", q / 10),
+        Policy::Adaptive(q) => format!("adaptive q{}", q / 10),
+        Policy::None => "none".to_string(),
+    };
+    let mut list = Vec::new();
+    let mut add = |group, label: String, sc| list.push(PartitionCase { group, label, sc });
+    for p in [Policy::WorstCase, Policy::Quantile(500), Policy::Quantile(900), Policy::Quantile(950), Policy::Quantile(990), Policy::Adaptive(950), Policy::None] {
+        add("policy", label(p), with(Scenario::skewed(), p));
+    }
+    for p in [Policy::WorstCase, Policy::Quantile(950), Policy::Adaptive(950), Policy::None] {
+        add("policy uniform", format!("uniform / {}", label(p)), with(Scenario::uniform(), p));
+    }
+    for pct in [80, 90, 110, 150] {
+        let mut sc = Scenario::skewed();
+        sc.input_bound_pct = pct;
+        add("input bound", format!("input bound {pct}%"), sc);
+    }
+    for pct in [90, 110] {
+        let mut sc = Scenario::skewed();
+        sc.ledger_price_pct = pct;
+        add("price", format!("ledger prices {pct}%"), sc);
+    }
+    let mut sc = Scenario::skewed();
+    sc.price_rise = Some((450 * 1_000_000, 110));
+    add("price", "provider +10% at 450 s".into(), sc);
+    for cap in [32_000, 128_000] {
+        for p in [Policy::WorstCase, Policy::Quantile(950), Policy::Adaptive(950), Policy::None] {
+            let mut sc = with(Scenario::skewed(), p);
+            sc.output_cap = Some(cap);
+            add("output cap", format!("cap {}k / {}", cap / 1_000, label(p)), sc);
+        }
+    }
+    for (mean_k, hi) in [(32, 63_000), (128, 255_000)] {
+        for p in [Policy::WorstCase, Policy::None] {
+            let mut sc = with(Scenario::skewed(), p);
+            sc.input_tokens = (1_000, hi);
+            add("input size", format!("input {mean_k}k / {}", label(p)), sc);
+        }
+    }
+    for m in [2, 10] {
+        for p in [Policy::Quantile(950), Policy::None] {
+            let mut sc = with(Scenario::skewed(), p);
+            sc.workers_per_sub = m;
+            add("concurrency", format!("M = {m} / {}", label(p)), sc);
+        }
+    }
+    list
+}
+
 /// Spec 02 R2.1: the links between the sub-agents of the given demand ranks and the root are cut
 /// from `start` (inclusive) to `end` (exclusive); `end = None` means until the end of the run.
 /// Links between a worker and its own sub-agent's ledger are never cut (R2.2).
@@ -241,6 +328,11 @@ impl Scenario {
             heartbeat_ms: 5_000,
             detect_ms: 30_000,
             replace_ms: None,
+            policy: Policy::WorstCase,
+            input_bound_pct: 100,
+            ledger_price_pct: 100,
+            price_rise: None,
+            output_cap: None,
         }
     }
 
@@ -327,7 +419,55 @@ impl Scenario {
 
     /// Largest possible worst case of one call.
     pub fn max_worst_case(&self) -> Money {
-        self.input_tokens.1 as Money * self.price_in + self.max_tokens as Money * self.price_out
+        self.input_tokens.1 as Money * self.price_in + self.cap() as Money * self.price_out
+    }
+
+    /// Spec 04: the output cap used in w.
+    pub fn cap(&self) -> u64 {
+        self.output_cap.unwrap_or(self.max_tokens)
+    }
+
+    /// Spec 04 R4.1: whether every hold covers its call's bill, so study 01's checks apply.
+    pub fn estimate_safe(&self) -> bool {
+        self.policy == Policy::WorstCase && self.input_bound_pct >= 100 && self.ledger_price_pct >= 100 && self.price_rise.is_none()
+    }
+
+    /// Spec 04: study 01's rule exactly (any cap): `next_request`'s values stand.
+    pub fn exact_estimate(&self) -> bool {
+        self.policy == Policy::WorstCase && self.input_bound_pct == 100 && self.ledger_price_pct == 100 && self.price_rise.is_none()
+    }
+
+    /// Spec 04 R1.3: the paired run, the same scenario under study 01's rule.
+    pub fn with_exact_estimate(&self) -> Self {
+        Self { policy: Policy::WorstCase, input_bound_pct: 100, ledger_price_pct: 100, price_rise: None, ..self.clone() }
+    }
+
+    /// Spec 04: the ledger's hold for a request (`learned` is the adaptive policy's output
+    /// estimate, if warmed up). With defaults it equals `Request::worst_case`.
+    pub fn hold(&self, req: &Request, learned: Option<u64>) -> Money {
+        let out_est = match self.policy {
+            Policy::None => return 0,
+            Policy::WorstCase => self.cap(),
+            Policy::Quantile(q) => self.output_quantile(q),
+            Policy::Adaptive(_) => learned.unwrap_or(self.cap()),
+        };
+        let input = (req.input_tokens * self.input_bound_pct).div_ceil(100);
+        let at_list = input as Money * self.price_in + out_est.min(self.cap()) as Money * self.price_out;
+        (at_list * self.ledger_price_pct as Money + 99) / 100
+    }
+
+    /// Spec 04 R2.2: the q-quantile (per mille) of the uniform output distribution, rounded up.
+    pub fn output_quantile(&self, q: u64) -> u64 {
+        self.min_output_tokens + ((self.max_tokens - self.min_output_tokens) * q).div_ceil(1_000)
+    }
+
+    /// Spec 04 R3.3: the provider's bill for a request admitted at `t`.
+    pub fn bill(&self, req: &Request, t: Micros) -> Money {
+        let list = req.input_tokens as Money * self.price_in + req.output_tokens as Money * self.price_out;
+        match self.price_rise {
+            Some((at, pct)) if t >= at => (list * pct as Money + 99) / 100,
+            _ => list,
+        }
     }
 }
 
@@ -390,8 +530,10 @@ pub struct Request {
     pub think: Micros,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// `input · p_in + max_tokens · p_out`, reserved before the call.
+    /// `input · p_in + cap · p_out`, the true worst case.
     pub worst_case: Money,
+    /// Spec 04: what the deciding ledger holds; set at each decision (`Scenario::hold`).
+    pub held: Money,
     /// `input · p_in + output · p_out`, settled after the call.
     pub actual: Money,
     pub duration: Micros,
@@ -409,7 +551,8 @@ pub fn next_request(sc: &Scenario, rank: usize, rng: &mut SplitMix64) -> Request
         think,
         input_tokens,
         output_tokens,
-        worst_case: input_cost + sc.max_tokens as Money * sc.price_out,
+        worst_case: input_cost + sc.cap() as Money * sc.price_out,
+        held: input_cost + sc.cap() as Money * sc.price_out,
         actual: input_cost + output_tokens as Money * sc.price_out,
         duration: (sc.call_base_ms + sc.call_per_output_token_ms * output_tokens) * MS,
     }
@@ -577,6 +720,14 @@ pub struct RunResult {
     /// Calls admitted for a stale epoch (epochs off), and requests denied as stale (epochs on).
     pub stale_admissions: u64,
     pub stale_denials: u64,
+    /// Spec 04 R5: admitted calls whose bill exceeded their hold; the peak over time of the
+    /// shortfall in flight Σ max(0, a − h), over all ledgers and summed over each ledger's own
+    /// peak; ledgers ending below zero and Σ of their negative balances.
+    pub under_held: u64,
+    pub shortfall_peak: Money,
+    pub ledger_shortfall: Money,
+    pub overdrawn_ledgers: u64,
+    pub overdrawn: Money,
     /// Messages: heartbeats, revocations (with re-sends) and returns of revoked money.
     pub heartbeats: u64,
     pub revocation_messages: u64,
@@ -743,6 +894,25 @@ impl RunResult {
 }
 
 impl RunResult {
+    /// Spec 04 R5 metrics of this run alone. Money in $.
+    pub fn estimate_metrics(&self) -> Vec<(&'static str, f64)> {
+        let usd = |m: Money| m as f64 / 1e6;
+        let ratio = |a: f64, b: f64| if b == 0.0 { f64::NAN } else { a / b };
+        let mean_call = ratio(self.actual_admitted as f64, self.admitted as f64);
+        vec![
+            ("spend_share", ratio(self.spent as f64, self.budget as f64)),
+            ("overshoot_share", ratio(self.overshoot as f64, self.budget as f64)),
+            ("overshot", f64::from(u8::from(self.overshoot > 0))),
+            ("overshoot_mean_calls", ratio(self.overshoot as f64, mean_call)),
+            ("shortfall_peak_usd", usd(self.shortfall_peak)),
+            ("ledger_shortfall_usd", usd(self.ledger_shortfall)),
+            ("under_held_share", ratio(self.under_held as f64, self.admitted as f64)),
+            ("overdrawn_ledgers", self.overdrawn_ledgers as f64),
+            ("overdrawn_usd", usd(self.overdrawn)),
+            ("mean_call_usd", mean_call / 1e6),
+        ]
+    }
+
     /// Spec 03 R5 metrics of this run alone. Money in $, time in s; NaN when a time is
     /// undefined (no crash, or the money never came back).
     pub fn crash_metrics(&self) -> Vec<(&'static str, f64)> {
@@ -777,6 +947,21 @@ pub fn paired_crash_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static 
         ("fairness_shortfall_change_usd", (run.fairness_shortfall - base.fairness_shortfall) as f64 / 1e6),
         ("admitted_change", run.admitted as f64 - base.admitted as f64),
         ("overshoot_change_usd", (run.overshoot - base.overshoot) as f64 / 1e6),
+    ]
+}
+
+/// Spec 04 R5.7: a run against `base`, the same scenario and seed under study 01's rule
+/// (`Scenario::with_exact_estimate`).
+pub fn paired_estimate_metrics(run: &RunResult, base: &RunResult) -> Vec<(&'static str, f64)> {
+    let metric = |r: &RunResult, name: &str| r.metrics().into_iter().find(|(n, _)| *n == name).map_or(f64::NAN, |(_, v)| v);
+    let change = |name: &str| metric(run, name) - metric(base, name);
+    vec![
+        ("utilization_change", change("utilization")),
+        ("false_denial_rate_requests_change", change("false_denial_rate_requests")),
+        ("slack_ratio_change", change("slack_ratio")),
+        ("overshoot_change_usd", (run.overshoot - base.overshoot) as f64 / 1e6),
+        ("fairness_shortfall_change_usd", (run.fairness_shortfall - base.fairness_shortfall) as f64 / 1e6),
+        ("admitted_change", run.admitted as f64 - base.admitted as f64),
     ]
 }
 
@@ -1089,6 +1274,13 @@ struct Sim<'a> {
     known_others: Vec<Money>,
     /// Σ (w − a) over open reservations (R5.9).
     open_slack: Money,
+    /// Spec 04: shortfall in flight per ledger and in total, and each ledger's peak.
+    open_short: Vec<Money>,
+    peak_short: Vec<Money>,
+    open_short_total: Money,
+    /// Spec 04 R2.3: histogram of settled output lengths, and how many settled.
+    adapt_hist: [u64; ADAPTIVE_BINS],
+    adapt_n: u64,
     /// Next timeline sample time.
     next_sample: Micros,
     /// Per sub-agent: start of the current starvation period (R5.11).
@@ -1179,6 +1371,11 @@ impl<'a> Sim<'a> {
             reported: vec![0; sc.sub_agents],
             known_others: vec![0; sc.sub_agents],
             open_slack: 0,
+            open_short: vec![0; sc.sub_agents + 1],
+            peak_short: vec![0; sc.sub_agents + 1],
+            open_short_total: 0,
+            adapt_hist: [0; ADAPTIVE_BINS],
+            adapt_n: 0,
             next_sample: 0,
             starving_since: vec![None; sc.sub_agents],
             false_starving_since: vec![None; sc.sub_agents],
@@ -1276,6 +1473,11 @@ impl<'a> Sim<'a> {
                 replacements: 0,
                 stale_admissions: 0,
                 stale_denials: 0,
+                under_held: 0,
+                shortfall_peak: 0,
+                ledger_shortfall: 0,
+                overdrawn_ledgers: 0,
+                overdrawn: 0,
                 heartbeats: 0,
                 revocation_messages: 0,
                 return_messages: 0,
@@ -1353,10 +1555,13 @@ impl<'a> Sim<'a> {
             self.out.stranded_peak = self.out.stranded_peak.max(self.stranded_now);
         }
         if self.is_hard() {
-            self.check_safety();
+            // Spec 04 R4: study 01's checks only where every hold covers its bill.
+            if self.sc.estimate_safe() {
+                self.check_safety();
+            }
             // Spec 02 R4.1: with partitions, money moves through outboxes, orphaned reservations
             // and un-acknowledged grants; check that none is lost or created at every step.
-            if !self.sc.partitions.is_empty() || self.track {
+            if !self.sc.partitions.is_empty() || self.track || !self.sc.estimate_safe() {
                 self.check_conservation();
             }
         }
@@ -1403,6 +1608,7 @@ impl<'a> Sim<'a> {
         }
         self.out.exhaustion = self.out.exhaustion.min(self.end);
         self.out.held_at_end = self.ledgers.iter().map(|l| l.reserved).sum();
+        self.finish_estimate();
         self.out.outbox_left = self.outbox.iter().map(|o| o.len() as u64).sum();
         self.out.in_flight_at_end = self.in_flight;
         let heal = self.sc.window.as_ref().and_then(|w| w.end);
@@ -1466,8 +1672,11 @@ impl<'a> Sim<'a> {
         match self.strategy {
             Strategy::Unconstrained => true,
             // R3.1–R3.3: the deciding ledger (root for Central) must hold w.
+            // Spec 04 R2.4: a hold of 0 (policy None) is admitted while avail > 0.
+            Strategy::Central | Strategy::StaticQuota | Strategy::Hierarchical if worst_case == 0 => l.avail > 0,
             Strategy::Central | Strategy::StaticQuota | Strategy::Hierarchical => l.avail >= worst_case,
             // R3.4: no hard bound; the view of the others may be stale.
+            Strategy::Optimistic if worst_case == 0 => self.known_others[sub] + l.reserved + l.spent < self.budget,
             Strategy::Optimistic => {
                 self.known_others[sub] + l.reserved + l.spent + worst_case <= self.budget
             }
@@ -1636,10 +1845,68 @@ impl<'a> Sim<'a> {
         l.spent += actual;
         l.avail += worst_case - actual;
         self.open_slack -= worst_case - actual;
+        let short = (actual - worst_case).max(0);
+        self.open_short[ledger] -= short;
+        self.open_short_total -= short;
         self.out.spent += actual;
         self.out.spent_per_sub[sub] += actual;
         if self.strategy != Strategy::Unconstrained && self.out.spent > self.budget && self.out.overshoot_at.is_none() {
             self.out.overshoot_at = Some(self.now);
+        }
+    }
+
+    /// Spec 04 R2.3: the adaptive policy's output estimate: the upper edge of the histogram bin
+    /// where the settled outputs first reach the quantile. None before warm-up or for other policies.
+    fn learned_output(&self) -> Option<u64> {
+        let Policy::Adaptive(q) = self.sc.policy else { return None };
+        if self.adapt_n < ADAPTIVE_WARMUP {
+            return None;
+        }
+        let need = (self.adapt_n * q).div_ceil(1_000).max(1);
+        let width = (self.sc.max_tokens + 1).div_ceil(ADAPTIVE_BINS as u64);
+        let mut cum = 0;
+        for (i, n) in self.adapt_hist.iter().enumerate() {
+            cum += n;
+            if cum >= need {
+                return Some(((i as u64 + 1) * width - 1).min(self.sc.max_tokens));
+            }
+        }
+        Some(self.sc.max_tokens)
+    }
+
+    /// Spec 04 R5.3, R5.4: an admitted call short by `short` (≤ 0: fully held).
+    fn note_shortfall(&mut self, ledger: usize, short: Money) {
+        if short <= 0 {
+            return;
+        }
+        self.out.under_held += 1;
+        self.open_short[ledger] += short;
+        self.peak_short[ledger] = self.peak_short[ledger].max(self.open_short[ledger]);
+        self.open_short_total += short;
+        self.out.shortfall_peak = self.out.shortfall_peak.max(self.open_short_total);
+    }
+
+    /// Spec 04 R4.3, R5.5: overdrawn ledgers, and the bound of design section 1: a hard
+    /// strategy's ledger ends at most its own peak shortfall in flight below zero, so the team
+    /// overshoots by at most the sum of those peaks (one ledger for Central).
+    fn finish_estimate(&mut self) {
+        self.out.ledger_shortfall = self.peak_short.iter().sum();
+        for (i, l) in self.ledgers.iter().enumerate() {
+            if l.avail < 0 {
+                self.out.overdrawn_ledgers += 1;
+                self.out.overdrawn -= l.avail;
+                if self.is_hard() {
+                    assert!(
+                        -l.avail <= self.peak_short[i],
+                        "spec 04 R4.3 violated: ledger {i} ends at {} below its peak shortfall {} ({:?}, {}, seed {})",
+                        l.avail, self.peak_short[i], self.strategy, self.sc.name, self.out.seed
+                    );
+                }
+            }
+        }
+        if self.is_hard() {
+            let overshoot = (self.out.spent - self.budget).max(0);
+            assert!(overshoot <= self.out.ledger_shortfall, "spec 04 R4.3 violated: overshoot {overshoot} > Σ ledger shortfall peaks {} ({:?}, seed {})", self.out.ledger_shortfall, self.strategy, self.out.seed);
         }
     }
 
@@ -1662,6 +1929,15 @@ impl<'a> Sim<'a> {
                 self.schedule(one_way, Event::Decide { worker });
             }
             Event::Decide { worker } => {
+                // Spec 04: the hold from the ledger's estimate, and the bill at the provider's
+                // prices now. With study 01's defaults both are unchanged.
+                if !self.sc.exact_estimate() {
+                    let learned = self.learned_output();
+                    let (now, sc) = (self.now, self.sc);
+                    let w = &mut self.workers[worker];
+                    w.req.held = sc.hold(&w.req, learned);
+                    w.req.actual = sc.bill(&w.req, now);
+                }
                 let (sub, req) = (self.workers[worker].sub, self.workers[worker].req);
                 let ledger = self.deciding_ledger(sub);
                 let back = self.one_way();
@@ -1677,15 +1953,15 @@ impl<'a> Sim<'a> {
                     if !self.sc.link_up(sub, now + back) {
                         self.out.root_messages += 1; // the request
                         self.note_lost(sub, MsgKind::AdmissionReply, now + back);
-                        if !self.tombs.contains(&id) && self.admits(ledger, sub, req.worst_case) {
+                        if !self.tombs.contains(&id) && self.admits(ledger, sub, req.held) {
                             // Reserved at the root, but the call never runs: the worker's release
                             // (sent when its timer fires) frees it.
                             let l = &mut self.ledgers[ledger];
-                            l.avail -= req.worst_case;
-                            l.reserved += req.worst_case;
-                            self.orphans.insert(id, req.worst_case);
+                            l.avail -= req.held;
+                            l.reserved += req.held;
+                            self.orphans.insert(id, req.held);
                             self.out.orphaned_reservations += 1;
-                            self.hold(req.worst_case);
+                            self.hold(req.held);
                         }
                         self.schedule_timeout(back, Event::AdmissionTimeout { worker, id });
                         return;
@@ -1703,21 +1979,21 @@ impl<'a> Sim<'a> {
                 self.count_attempt(worker);
                 // A tombstoned id was released before the root saw its request (design 3.1, A4).
                 let tombstoned = self.strategy == Strategy::Central && self.tombs.contains(&self.workers[worker].attempt);
-                if !tombstoned && self.admits(ledger, sub, req.worst_case) {
+                if !tombstoned && self.admits(ledger, sub, req.held) {
                     self.workers[worker].reservation = self.workers[worker].attempt;
                     if self.track {
                         let (id, epoch) = (self.workers[worker].attempt, self.workers[worker].epoch);
-                        self.open_res.insert(id, OpenRes { sub, ledger, worker, worst_case: req.worst_case, actual: req.actual, epoch });
+                        self.open_res.insert(id, OpenRes { sub, ledger, worker, worst_case: req.held, actual: req.actual, epoch });
                         if stale {
                             self.out.stale_admissions += 1;
-                            self.note_reclaim("stale-admitted", sub, req.worst_case);
+                            self.note_reclaim("stale-admitted", sub, req.held);
                         }
                     }
                     let l = &mut self.ledgers[ledger];
-                    l.avail -= req.worst_case;
-                    l.reserved += req.worst_case;
+                    l.avail -= req.held;
+                    l.reserved += req.held;
                     self.out.admitted += 1;
-                    self.out.worst_case_admitted += req.worst_case;
+                    self.out.worst_case_admitted += req.held;
                     self.out.actual_admitted += req.actual;
                     self.out.admission_latency += 2 * back;
                     self.out.admitted_duration += req.duration;
@@ -1730,7 +2006,8 @@ impl<'a> Sim<'a> {
                         self.note_recovery(sub);
                     }
                     // The simulator knows a at admission; a real ledger does not (R5.9).
-                    self.open_slack += req.worst_case - req.actual;
+                    self.open_slack += req.held - req.actual;
+                    self.note_shortfall(ledger, req.actual - req.held);
                     self.out.peak_slack = self.out.peak_slack.max(self.open_slack);
                     #[cfg(test)]
                     self.admitted_log[worker].push(req);
@@ -1744,7 +2021,7 @@ impl<'a> Sim<'a> {
                             worker: w.slot,
                             admitted: now,
                             settled: 0,
-                            worst_case: req.worst_case,
+                            worst_case: req.held,
                             actual: req.actual,
                         });
                     }
@@ -1790,6 +2067,9 @@ impl<'a> Sim<'a> {
                 let w = &mut self.workers[worker];
                 let (sub, done) = (w.sub, w.req);
                 w.req = next_request(self.sc, sub + 1, &mut w.rng);
+                let bin = (done.output_tokens as usize * ADAPTIVE_BINS / (self.sc.max_tokens as usize + 1)).min(ADAPTIVE_BINS - 1);
+                self.adapt_hist[bin] += 1;
+                self.adapt_n += 1;
                 w.attempted = false;
                 w.false_denied = false;
                 w.early_false_denied = false;
@@ -1806,7 +2086,7 @@ impl<'a> Sim<'a> {
                         ledger,
                         sub,
                         id: self.workers[worker].reservation,
-                        worst_case: done.worst_case,
+                        worst_case: done.held,
                         actual: done.actual,
                     },
                 );
@@ -2431,6 +2711,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             worst_case,
+            held: worst_case,
             actual,
             duration: 1_000 * MS,
         }
@@ -3336,5 +3617,79 @@ mod tests {
         assert!((m["budget_max_calls"] - r.budget as f64 / sc.max_worst_case() as f64).abs() < 1e-9);
         assert_eq!(m["overshoot_max_calls"], 0.0);
     }
-}
 
+    /// Spec 04 R3.4, R2: holds with defaults equal study 01's w; each policy's hold; errors.
+    #[test]
+    fn spec04_holds() {
+        let sc = Scenario::skewed();
+        let r = Request { think: 0, input_tokens: 4_000, output_tokens: 1_000, worst_case: 4_000 * 3 + 2_048 * 15, held: 0, actual: 4_000 * 3 + 1_000 * 15, duration: 0 };
+        assert_eq!(sc.hold(&r, None), r.worst_case);
+        assert!(sc.exact_estimate() && sc.estimate_safe());
+        let with = |f: fn(&mut Scenario)| { let mut s = Scenario::skewed(); f(&mut s); s };
+        assert_eq!(with(|s| s.policy = Policy::None).hold(&r, None), 0);
+        assert_eq!(sc.output_quantile(500), 100 + 974);
+        assert_eq!(with(|s| s.policy = Policy::Quantile(500)).hold(&r, None), 12_000 + 1_074 * 15);
+        assert_eq!(with(|s| s.policy = Policy::Adaptive(950)).hold(&r, None), r.worst_case, "warm-up holds the cap");
+        assert_eq!(with(|s| s.policy = Policy::Adaptive(950)).hold(&r, Some(1_500)), 12_000 + 1_500 * 15);
+        assert_eq!(with(|s| s.input_bound_pct = 80).hold(&r, None), 3_200 * 3 + 2_048 * 15);
+        assert_eq!(with(|s| s.ledger_price_pct = 90).hold(&r, None), (r.worst_case * 90 + 99) / 100);
+        let rise = with(|s| s.price_rise = Some((10, 110)));
+        assert_eq!((rise.bill(&r, 9), rise.bill(&r, 10)), (r.actual, (r.actual * 110 + 99) / 100));
+        assert!(!rise.estimate_safe() && !rise.exact_estimate());
+        let cap = with(|s| s.output_cap = Some(128_000));
+        let rc = next_request(&cap, 1, &mut SplitMix64::new(1));
+        assert_eq!(rc.worst_case, rc.input_tokens as Money * 3 + 128_000 * 15);
+        assert!(rc.output_tokens <= 2_048 && cap.exact_estimate(), "the cap changes w only");
+    }
+
+    /// Spec 04 R2.4, R2.5: policy None admits at avail 1 and not at 0; a bill above the hold
+    /// takes avail below zero, and conservation holds.
+    #[test]
+    fn spec04_none_admits_while_positive_and_overdraws() {
+        let mut sc = Scenario::skewed();
+        sc.policy = Policy::None;
+        let mut sim = Sim::new(&sc, Strategy::Central, 1, 100);
+        sim.ledgers[ROOT].avail = 1;
+        assert!(sim.admits(ROOT, 0, 0));
+        sim.ledgers[ROOT].avail = 0;
+        assert!(!sim.admits(ROOT, 0, 0));
+        sim.ledgers[ROOT] = Ledger { avail: 100, reserved: 0, spent: 0 };
+        sim.note_shortfall(ROOT, 150);
+        sim.apply_settlement(ROOT, 0, 0, 150);
+        assert_eq!(sim.ledgers[ROOT].avail, -50);
+        sim.check_conservation();
+        sim.finish_estimate();
+        assert_eq!((sim.out.overdrawn_ledgers, sim.out.overdrawn, sim.out.under_held, sim.out.shortfall_peak), (1, 50, 1, 150));
+    }
+
+    /// Spec 04 R2.3: the histogram quantile is the upper edge of the bin that reaches q.
+    #[test]
+    fn spec04_adaptive_quantile() {
+        let mut sc = Scenario::skewed();
+        sc.policy = Policy::Adaptive(950);
+        let mut sim = Sim::new(&sc, Strategy::Central, 1, 100);
+        assert_eq!(sim.learned_output(), None);
+        let width = (sc.max_tokens + 1).div_ceil(ADAPTIVE_BINS as u64);
+        sim.adapt_hist[3] = 19;
+        sim.adapt_hist[10] = 1;
+        sim.adapt_n = 20;
+        assert_eq!(sim.learned_output(), Some(4 * width - 1), "19 of 20 = 95% sit in bin 3");
+    }
+
+    /// Spec 04 R6.3: every case, 10 seeds: safe estimates never overshoot or overdraw; the
+    /// bound of R4.3 is asserted inside every run.
+    #[test]
+    fn spec04_property_every_case() {
+        for c in estimate_protocol() {
+            for seed in 1..=10 {
+                let r = reference(&c.sc, seed);
+                for s in Strategy::COMPARED {
+                    let out = simulate(&c.sc, s, seed, &r);
+                    if c.sc.estimate_safe() && s != Strategy::Optimistic {
+                        assert_eq!((out.overshoot, out.overdrawn_ledgers), (0, 0), "{} {s:?} seed {seed}", c.label);
+                    }
+                }
+            }
+        }
+    }
+}
