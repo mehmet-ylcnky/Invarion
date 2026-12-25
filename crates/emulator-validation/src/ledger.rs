@@ -292,6 +292,53 @@ impl Ledgers {
         }
     }
 
+    /// Spec 04 R2.4: reserves a hold `h ≥ 0` that may be below the call's worst case. A hold of
+    /// 0 (policy "none") is admitted while `avail > 0`.
+    pub async fn reserve_hold(&self, pk: &str, h: Money) -> Result<Reservation, String> {
+        if h < 0 {
+            return Err(format!("ledger {pk}: hold {h} must be ≥ 0"));
+        }
+        let cond = if h == 0 { "avail > :h" } else { "avail >= :h" };
+        match self.update_retry(pk, "SET avail = avail - :h, reserved = reserved + :h", cond, &[(":h", h)]).await? {
+            true => Ok(Reservation::Admitted),
+            false => Ok(Reservation::Denied),
+        }
+    }
+
+    /// Spec 04 R8.2: settles a hold `h` at actual cost `a`, which may exceed `h`: the available
+    /// balance may go below zero, so an overspend is visible in the ledger.
+    pub async fn settle_over(&self, pk: &str, h: Money, a: Money) -> Result<(), String> {
+        if h < 0 || a < 0 {
+            return Err(format!("ledger {pk}: settle_over needs h, a ≥ 0, got h = {h}, a = {a}"));
+        }
+        let expr = "SET reserved = reserved - :h, spent = spent + :a, avail = avail + :d";
+        match self.update_retry(pk, expr, "reserved >= :h", &[(":h", h), (":a", a), (":d", h - a)]).await? {
+            true => Ok(()),
+            false => Err(format!("ledger {pk}: settle_over h = {h}: less than h reserved")),
+        }
+    }
+
+    /// One conditional update, retried after a transaction conflict. `false`: the condition failed.
+    async fn update_retry(&self, pk: &str, expr: &str, cond: &str, values: &[(&str, Money)]) -> Result<bool, String> {
+        let mut attempt = 0;
+        loop {
+            let mut u = self.client.update_item().table_name(&self.table).key("pk", key(pk)).update_expression(expr).condition_expression(cond);
+            for (name, v) in values {
+                u = u.expression_attribute_values(*name, n(*v));
+            }
+            match u.send().await {
+                Ok(_) => return Ok(true),
+                Err(e) if e.as_service_error().is_some_and(|s| s.is_conditional_check_failed_exception()) => return Ok(false),
+                Err(e) if attempt < CONFLICT_RETRIES && e.as_service_error().is_some_and(|s| s.is_transaction_conflict_exception()) => {
+                    self.conflicts.fetch_add(1, Ordering::SeqCst);
+                    conflict_backoff(attempt).await;
+                    attempt += 1;
+                }
+                Err(e) => return Err(format!("ledger {pk}: {}", err(e))),
+            }
+        }
+    }
+
     /// Releases a reservation that was never used (settle at 0).
     pub async fn release(&self, pk: &str, w: Money) -> Result<(), String> {
         self.settle(pk, w, 0).await

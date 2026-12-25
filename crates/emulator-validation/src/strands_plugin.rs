@@ -35,10 +35,23 @@ pub struct PluginStats {
     pub violations: u64,
     /// Σ settled cost.
     pub spent: Money,
+    /// Spec 04: the largest single settled cost.
+    pub max_settled: Money,
+}
+
+/// Spec 04 R8.4: what the plugin holds before a model call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// The worst case (study 01).
+    Worst,
+    /// Nothing, admitting while the ledger's available balance is above zero (Agensh's rule).
+    Nothing,
 }
 
 struct Pending {
     w: Money,
+    /// What was reserved: `w`, or 0 with `Hold::Nothing`.
+    h: Money,
     input_bound: u64,
     max_tokens: u64,
 }
@@ -46,6 +59,7 @@ struct Pending {
 struct Inner {
     ledgers: Ledgers,
     pk: String,
+    hold: Hold,
     pending: Mutex<Option<Pending>>,
     stats: Mutex<PluginStats>,
 }
@@ -65,9 +79,15 @@ struct After(Arc<Inner>);
 
 impl BudgetPlugin {
     pub fn new(ledgers: Ledgers, ledger: impl Into<String>) -> Self {
+        Self::with_hold(ledgers, ledger, Hold::Worst)
+    }
+
+    /// Spec 04: a plugin that holds `hold` before each call.
+    pub fn with_hold(ledgers: Ledgers, ledger: impl Into<String>, hold: Hold) -> Self {
         Self(Arc::new(Inner {
             ledgers,
             pk: ledger.into(),
+            hold,
             pending: Mutex::new(None),
             stats: Mutex::default(),
         }))
@@ -114,9 +134,11 @@ impl<'a> Hook<BeforeModelCallEvent<'a>> for Before {
         if inner.pending.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
             return Err("budget: the previous model call of this agent was not settled".into());
         }
-        match inner.ledgers.reserve(&inner.pk, w).await? {
+        let h = if inner.hold == Hold::Worst { w } else { 0 };
+        let admitted = if h == w { inner.ledgers.reserve(&inner.pk, w).await? } else { inner.ledgers.reserve_hold(&inner.pk, h).await? };
+        match admitted {
             Reservation::Admitted => {
-                *inner.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending { w, input_bound, max_tokens });
+                *inner.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending { w, h, input_bound, max_tokens });
                 inner.stats().reservations += 1;
                 Ok(())
             }
@@ -150,9 +172,14 @@ impl<'a> Hook<AfterModelCallEvent<'a>> for After {
             Some(_) => (p.w, Settled::Violation),
             None => (p.w, Settled::WorstCase),
         };
-        inner.ledgers.settle(&inner.pk, p.w, a).await?;
+        if p.h == p.w {
+            inner.ledgers.settle(&inner.pk, p.w, a).await?;
+        } else {
+            inner.ledgers.settle_over(&inner.pk, p.h, a).await?;
+        }
         let mut st = inner.stats();
         st.spent += a;
+        st.max_settled = st.max_settled.max(a);
         match how {
             Settled::Usage => st.settled_usage += 1,
             Settled::Partial => st.settled_partial += 1,

@@ -17,7 +17,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds. Values are mean
 | E9 | Larger inputs | **Confirmed** |
 | E10 | More workers | **Confirmed** |
 | E11 | TLC | **Confirmed, with a correction** |
-| E12 | Emulator | see `emulator-notes.md` |
+| E12 | Emulator | **Confirmed, with a nuance** |
 
 ## Evidence
 
@@ -34,7 +34,7 @@ Source: `summary.md` and `results.csv` in this folder, 30 seeds. Values are mean
 | E9 | **Confirmed** | Worst case's slack ratio 0.49 → 0.130 (32k inputs) and 0.037 (128k), against ≈ 0.15 and ≈ 0.04 expected. "None" on Central: $1.06 and $3.69, 2.7% of B in both, near the 3.2% of the default. |
 | E10 | **Confirmed** | "None" on Central: M = 2 $0.137 (3.3% of B), M = 5 $0.327 (3.2%), M = 10 $0.634 (3.1%): linear in M in $, constant as a share of B. Expected $0.16 and $0.8. |
 | E11 | **Confirmed, with a correction** | `formal/04-estimate/README.md`. A deficit `d` breaks `GlobalBudgetSafety`; `spent ≤ B + MaxOpen · d` holds and is tight. For "none" the tight bound is `MaxOpen · MaxW − 1`, not `MaxOpen · MaxW`: with integer money, admitting while avail > 0 means at most `B − 1` was spent at the last admission. |
-| E12 | see Phase D | |
+| E12 | **Confirmed, with a nuance** | `emulator-notes.md`. Central and Hierarchical at 3 × 3 and 10 × 5: holding the worst case, no ledger overdrawn and the team within B; holding nothing, every overdrawn ledger short by less than the shortfall of its last round (e.g. Central 10 × 5: 20,300 µ$ against 31,050), conservation in every run. Strands: holding nothing overdrew the orchestrator's ledger by 1,440 µ$, less than its largest call; the **team** stayed within B, because the sub-agents' ledgers still held money. The design expected a team overshoot there; the local overdraft is what appeared. |
 
 ## Findings not covered by an expectation
 
