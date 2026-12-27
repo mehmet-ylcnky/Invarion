@@ -58,6 +58,8 @@ A central counter is a real contender, not a strawman. LLM calls take seconds an
 | 09 | Dynamic spawning and spawn overhead | What do spawning, planning and result aggregation cost, can spawning be budget-aware, and what do batch fan-out bursts do? | planned |
 | 10 | Budget windows and replenishment | Can the limit be enforced per hour, day or month, with reservations open across a window boundary? | planned |
 
+What studies 01–05 found, in one place: `docs/research/07-research-findings.md`. The properties every model checks: `docs/research/08-invariant-catalogue.md`. What the budget must withstand, and what it trusts: `docs/research/09-threat-model.md`.
+
 Candidates that were considered and placed elsewhere (fairness, bursts, ledger scaling) are recorded in `docs/research/06-candidate-scenarios.md`.
 
 **Trust boundary.** The simulations and the Strands experiment assume cooperative agents: the budget plugin runs inside the agent, which holds its own credentials. A hard limit against an agent that ignores the plugin needs a gateway that holds the provider credentials. Study 07 builds and tests one; no result before it claims such a limit.
@@ -70,7 +72,7 @@ Later: selected results will be checked against a real AI system (agents run thr
 
 | Path | Contents |
 |---|---|
-| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes, candidate scenarios |
+| `docs/research/` | literature notes, system model, analysis of the four approaches, agent overheads, Strands notes, candidate scenarios, findings so far, invariant catalogue, threat model |
 | `docs/simulations/` | per-simulation reports and summaries (added as each one completes); `assets/` holds D3.js v7.9.0 (ISC license) for the offline presentations |
 | `formal/` | TLA+ models; the existing `.cfg` files are kept as reference from an earlier exploration |
 | `crates/` | Rust code, added per simulation |
