@@ -159,6 +159,18 @@ const DECKS = {
     18: [right],
     19: [right],
   },
+  "00-introduction": {
+    1: [noop],
+    2: [right],
+    3: [right, next, next],
+    4: [right],
+    5: [right, next, next, next],
+    6: [right, next, next],
+    7: [right, ...times(9, next)],
+    8: [right],
+    9: [right],
+    10: [right],
+  },
   "05-uncertain-outcome": {
     1: [noop],
     2: [right],
