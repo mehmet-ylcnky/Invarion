@@ -18,6 +18,8 @@ docs/simulations/04-reservation-estimation-error/*
 !docs/simulations/04-reservation-estimation-error/*.md
 docs/simulations/05-uncertain-outcome/*
 !docs/simulations/05-uncertain-outcome/*.md
+# The introduction deck has no write-up: everything in it stays local.
+docs/simulations/00-introduction/
 # Narration scripts for video recordings stay local (after the rule above, so they stay ignored).
 docs/simulations/*/transcript*.md
 docs/simulations/*/video/
