@@ -165,7 +165,7 @@ const DECKS = {
     3: [right, next, next],
     4: [right],
     5: [right, next, next, next],
-    6: [right, next, next],
+    6: [right, next, next, next],
     7: [right, ...times(9, next)],
     8: [right],
     9: [right],
